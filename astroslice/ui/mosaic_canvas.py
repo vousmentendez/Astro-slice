@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QGraphicsLineItem,
     QGraphicsPathItem,
     QGraphicsPixmapItem,
     QGraphicsRectItem,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QGraphicsView,
 )
 
+from ..background import paint_canvas_background
 from ..exporter import compute_watermark_rect, render_watermark_layer
 from ..geometry import clamp, get_mosaic_logical_dimensions
 from ..i18n import tr
@@ -76,7 +78,9 @@ class MosaicCanvasView(QGraphicsView):
         self._settings = MosaicSettings()
         self._items: List[MosaicItem] = []
         self._cutouts: Dict[str, QImage] = {}  # item_id -> premultiplied ARGB32 cutout QImage
+        self._pixmaps: Dict[str, QPixmap] = {}
         self._selected_index: Optional[int] = None
+        self._last_canvas_dims: tuple[int, int] = (0, 0)
 
         self._watermark = WatermarkConfig()
         self._logo_pixmap: Optional[QPixmap] = None
@@ -115,10 +119,13 @@ class MosaicCanvasView(QGraphicsView):
         logo_pixmap: Optional[QPixmap],
         expansion_overlay: Optional[QImage] = None,
         show_expansion_overlay: bool = False,
+        pixmaps: Optional[Dict[str, QPixmap]] = None,
     ) -> None:
         self._settings = settings
         self._items = items
         self._cutouts = cutouts
+        if pixmaps is not None:
+            self._pixmaps = pixmaps
         self._selected_index = selected_index
         self._watermark = watermark
         self._logo_pixmap = logo_pixmap
@@ -209,6 +216,27 @@ class MosaicCanvasView(QGraphicsView):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
+        bg_paths = [it.image.file_path for it in self._items if it.image is not None]
+        paint_canvas_background(
+            painter=painter,
+            width=float(w),
+            height=float(h),
+            bg_mode=self._settings.bg_mode,
+            bg_color=self._settings.background_color or "#030305",
+            bg_blur=self._settings.bg_blur,
+            bg_dim=self._settings.bg_dim,
+            image_paths=bg_paths,
+            pixmaps_cache=self._pixmaps,
+        )
+
+        # Composite nebulae on a transparent foreground layer first so Blurred Photo backdrop
+        # ONLY fills the empty spaces/feathered edges and NEVER washes out the nebulae!
+        fg_layer = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        fg_layer.fill(Qt.GlobalColor.transparent)
+        fg_painter = QPainter(fg_layer)
+        fg_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        fg_painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
         labels_to_draw = []
         for it in self._items:
             cut = self._cutouts.get(it.item_id)
@@ -217,19 +245,24 @@ class MosaicCanvasView(QGraphicsView):
             rect = self._item_rect_on_canvas(it, float(w), float(h))
             cx, cy = rect.center().x(), rect.center().y()
 
-            painter.save()
-            painter.setCompositionMode(composition_mode_for_blend(it.blend_mode))
-            painter.translate(cx, cy)
+            fg_painter.save()
+            fg_painter.setCompositionMode(composition_mode_for_blend(it.blend_mode))
+            fg_painter.translate(cx, cy)
             if it.rotation != 0.0:
-                painter.rotate(it.rotation)
-            painter.drawImage(
+                fg_painter.rotate(it.rotation)
+            fg_painter.drawImage(
                 QRectF(-rect.width() / 2.0, -rect.height() / 2.0, rect.width(), rect.height()),
                 cut,
             )
-            painter.restore()
+            fg_painter.restore()
 
             if self._settings.show_labels and it.show_label and it.label.strip():
                 labels_to_draw.append((it.label.strip(), cx, cy + rect.height() * 0.44))
+
+        fg_painter.end()
+
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        painter.drawImage(0, 0, fg_layer)
 
         for text, lx, ly in labels_to_draw:
             draw_mosaic_label(painter, text, lx, ly, float(w), self._settings)
@@ -294,6 +327,33 @@ class MosaicCanvasView(QGraphicsView):
             safe_rect.setZValue(15)
             self._scene.addItem(safe_rect)
 
+        # Optional Instagram Carousel Split guides (preview-only)
+        splits = max(1, min(10, int(self._settings.carousel_splits)))
+        if splits > 1:
+            split_pen = QPen(
+                QColor(110, 215, 255, 185),
+                max(2.0, max(w, h) * 0.0018),
+                Qt.PenStyle.DashLine,
+            )
+            slide_w = w / float(splits)
+            badge_font = QFont("Segoe UI")
+            badge_font.setPixelSize(max(13, round(min(w, h) * 0.022)))
+            badge_font.setBold(True)
+            for k in range(splits):
+                if k > 0:
+                    sx = k * slide_w
+                    sline = QGraphicsLineItem(sx, 0.0, sx, float(h))
+                    sline.setPen(split_pen)
+                    sline.setZValue(26)
+                    self._scene.addItem(sline)
+                lbl = QGraphicsSimpleTextItem(f"{k + 1}/{splits}")
+                lbl.setFont(badge_font)
+                lbl.setBrush(QBrush(QColor(110, 215, 255, 215)))
+                lb = lbl.boundingRect()
+                lbl.setPos(k * slide_w + (slide_w - lb.width()) / 2.0, max(10.0, h * 0.014))
+                lbl.setZValue(27)
+                self._scene.addItem(lbl)
+
         # Selection indicator on active nebula
         if (
             self._selected_index is not None
@@ -324,6 +384,7 @@ class MosaicCanvasView(QGraphicsView):
             if rendered is not None:
                 wm_qimg, draw_rect = rendered
                 wm_item = QGraphicsPixmapItem(QPixmap.fromImage(wm_qimg))
+                wm_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
                 wm_item.setPos(draw_rect.topLeft())
                 wm_item.setZValue(100)
                 self._scene.addItem(wm_item)
@@ -336,7 +397,9 @@ class MosaicCanvasView(QGraphicsView):
                     box.setZValue(101)
                     self._scene.addItem(box)
 
-        self._apply_zoom()
+        if (w, h) != self._last_canvas_dims:
+            self._last_canvas_dims = (w, h)
+            self._apply_zoom()
 
     def _is_point_in_watermark(self, pt: QPointF) -> bool:
         if not self._watermark.enabled or self._wm_rect is None:

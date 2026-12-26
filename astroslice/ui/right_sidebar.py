@@ -30,6 +30,7 @@ class RightSidebar(QFrame):
     # Mosaic object signals
     mosaic_item_edited = Signal(int, object)  # idx, dict of updates
     mosaic_lasso_requested = Signal(int)
+    mosaic_hero_requested = Signal(int)
     mosaic_layer_moved = Signal(int, int)  # idx, delta (+1 forward, -1 backward)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -42,6 +43,7 @@ class RightSidebar(QFrame):
 
         self._selected_mosaic_index: Optional[int] = None
         self._selected_mosaic: Optional[MosaicItem] = None
+        self._selected_mosaic_is_hero: bool = False
         self._mosaic_total: int = 0
         self._syncing = False
 
@@ -162,6 +164,10 @@ class RightSidebar(QFrame):
         self._m_lasso_btn.clicked.connect(self._on_open_lasso)
         mc.addWidget(self._m_lasso_btn)
 
+        self._m_hero_btn = QPushButton()
+        self._m_hero_btn.clicked.connect(self._on_set_hero)
+        mc.addWidget(self._m_hero_btn)
+
         self._m_scale_slider = SliderRow(
             tr("scale_label"), 6, 120, 34, step=1, unit="%", default_val=34
         )
@@ -255,12 +261,15 @@ class RightSidebar(QFrame):
 
         self.set_selected_strip(self._selected_strip_index, self._selected_strip)
         self.set_selected_mosaic(
-            self._selected_mosaic_index, self._selected_mosaic, self._mosaic_total
+            self._selected_mosaic_index,
+            self._selected_mosaic,
+            self._mosaic_total,
+            self._selected_mosaic_is_hero,
         )
         self.watermark_panel.retranslate_ui()
 
     def set_mode(self, mode: str) -> None:
-        self._strip_section.setVisible(mode == "grid")
+        self._strip_section.setVisible(mode in ("grid", "summary", "bento"))
         self._mosaic_section.setVisible(mode == "mosaic")
 
     def set_selected_strip(self, index: Optional[int], strip: Optional[StripItem]) -> None:
@@ -293,12 +302,17 @@ class RightSidebar(QFrame):
         self._syncing = False
 
     def set_selected_mosaic(
-        self, index: Optional[int], item: Optional[MosaicItem], total: int
+        self,
+        index: Optional[int],
+        item: Optional[MosaicItem],
+        total: int,
+        is_hero: bool = False,
     ) -> None:
         self._syncing = True
         self._selected_mosaic_index = index
         self._selected_mosaic = item
         self._mosaic_total = total
+        self._selected_mosaic_is_hero = is_hero
 
         if index is None or item is None:
             self._m_controls.setVisible(False)
@@ -306,6 +320,15 @@ class RightSidebar(QFrame):
         else:
             self._m_controls.setVisible(True)
             self._m_empty_hint.setVisible(False)
+            self._m_hero_btn.setText(tr("mosaic_is_hero") if is_hero else tr("mosaic_set_hero"))
+            self._m_hero_btn.setToolTip(tr("mosaic_hero_tip"))
+            if is_hero:
+                self._m_hero_btn.setStyleSheet(
+                    "QPushButton { background-color: #3d3012; color: #fbbf24; "
+                    "border: 1px solid #b45309; border-radius: 6px; padding: 5px 8px; font-weight: 600; }"
+                )
+            else:
+                self._m_hero_btn.setStyleSheet("")
             self._m_scale_slider.set_value(round(item.scale * 100), emit=False)
             self._m_rot_slider.set_value(round(item.rotation), emit=False)
             self._m_feather_slider.set_value(item.feather, emit=False)
@@ -341,6 +364,10 @@ class RightSidebar(QFrame):
     def _on_open_lasso(self) -> None:
         if self._selected_mosaic_index is not None:
             self.mosaic_lasso_requested.emit(self._selected_mosaic_index)
+
+    def _on_set_hero(self) -> None:
+        if self._selected_mosaic_index is not None:
+            self.mosaic_hero_requested.emit(self._selected_mosaic_index)
 
     def _emit_layer_move(self, delta: int) -> None:
         if self._selected_mosaic_index is not None:

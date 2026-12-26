@@ -31,10 +31,12 @@ from PySide6.QtWidgets import (
     QGraphicsView,
 )
 
+from ..background import build_blurred_backdrop_qimage
 from ..exporter import compute_watermark_rect, render_watermark_layer
 from ..geometry import (
     clamp,
     compute_diagonal_strips,
+    compute_strip_coverage_clearance,
     get_grid_logical_dimensions,
     hit_test_strip,
 )
@@ -171,6 +173,37 @@ class StripCanvasView(QGraphicsView):
         canvas_root.setFlag(QGraphicsItem.GraphicsItemFlag.ItemClipsChildrenToShape, True)
         self._scene.addItem(canvas_root)
 
+        # Optional blurred-photo backdrop behind strips (visible through unfilled gaps or empty slots)
+        if self._grid_settings.bg_mode == "blur":
+            strip_paths = [
+                s.image.file_path
+                for s in self._strips[: self._grid_settings.strip_count]
+                if s.image is not None
+            ]
+            if strip_paths:
+                bd = build_blurred_backdrop_qimage(
+                    w,
+                    h,
+                    strip_paths,
+                    blur_strength=self._grid_settings.bg_blur,
+                    dim_pct=self._grid_settings.bg_dim,
+                    fallback_color=self._grid_settings.background_color,
+                    pixmaps_cache=self._pixmaps,
+                )
+                bd_item = QGraphicsPixmapItem(
+                    QPixmap.fromImage(
+                        bd.scaled(
+                            w,
+                            h,
+                            Qt.AspectRatioMode.IgnoreAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    ),
+                    canvas_root,
+                )
+                bd_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+                bd_item.setZValue(-10)
+
         strip_geoms, dividers = compute_diagonal_strips(
             float(w),
             float(h),
@@ -260,24 +293,115 @@ class StripCanvasView(QGraphicsView):
                 line.setPen(pen)
                 line.setZValue(20)
 
-        # Selection highlight on active strip
+        # Selection highlight & edge-fill visual feedback (Blue = touching edge, Amber + bubble = unfilled!)
+        edge_tol = max(7.0, max(w, h) * 0.006)
+        for i, geom in enumerate(strip_geoms):
+            item = self._strips[i] if i < len(self._strips) else None
+            if item is None or item.image is None:
+                continue
+            pix = self._pixmaps.get(item.image.file_path)
+            if pix is None or pix.isNull():
+                continue
+
+            clearance = compute_strip_coverage_clearance(
+                geom,
+                float(w),
+                float(h),
+                float(pix.width()),
+                float(pix.height()),
+                item.offset_x,
+                item.offset_y,
+                item.scale,
+                item.rotation,
+            )
+
+            is_sel = self._selected_index == i
+            is_unfilled = clearance < -1.5
+            is_touching_edge = -1.5 <= clearance <= edge_tol
+
+            if is_unfilled or (is_sel and is_touching_edge):
+                poly = QPolygonF([QPointF(px, py) for px, py in geom.polygon])
+                sp = QPainterPath()
+                sp.addPolygon(poly)
+                sp.closeSubpath()
+                clipped = sp.intersected(canvas_path)
+                hl_item = QGraphicsPathItem(clipped, canvas_root)
+                hl_item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+                if is_unfilled:
+                    pen = QPen(QColor("#f59e0b"), max(3.5, max(w, h) * 0.0030), Qt.PenStyle.DashLine)
+                    hl_item.setPen(pen)
+                    hl_item.setZValue(32)
+
+                    # Subtle speech-bubble warning pill on unfilled strip
+                    badge_txt = tr("slice_unfilled_tip")
+                    bf = QFont("Segoe UI")
+                    bf.setPixelSize(max(12, round(min(w, h) * 0.017)))
+                    bf.setBold(True)
+                    t_item = QGraphicsSimpleTextItem(badge_txt, canvas_root)
+                    t_item.setFont(bf)
+                    t_item.setBrush(QBrush(QColor("#fef3c7")))
+                    tb = t_item.boundingRect()
+                    bw = tb.width() + 16
+                    bh = tb.height() + 8
+                    bx = clamp(geom.center_x - bw / 2.0, 8.0, w - bw - 8.0)
+                    by = clamp(geom.center_y - bh / 2.0, 8.0, h - bh - 8.0)
+
+                    pill_path = QPainterPath()
+                    pill_path.addRoundedRect(QRectF(bx, by, bw, bh), bh / 2.0, bh / 2.0)
+                    pill = QGraphicsPathItem(pill_path, canvas_root)
+                    pill.setBrush(QBrush(QColor(120, 53, 15, 225)))
+                    pill.setPen(QPen(QColor("#f59e0b"), max(1.2, w * 0.001)))
+                    pill.setZValue(38)
+                    t_item.setPos(bx + 8, by + 4)
+                    t_item.setZValue(39)
+                else:
+                    # Crisp electric blue glow when zoomed/panned right onto the frame edge!
+                    pen = QPen(QColor("#38bdf8"), max(4.0, max(w, h) * 0.0036))
+                    hl_item.setPen(pen)
+                    hl_item.setZValue(33)
+
+        # Standard white selection outline when comfortably filled (neither unfilled nor touching edge)
         if (
             self._selected_index is not None
             and 0 <= self._selected_index < len(strip_geoms)
         ):
             sel_geom = strip_geoms[self._selected_index]
-            sel_poly = QPolygonF([QPointF(px, py) for px, py in sel_geom.polygon])
-            sel_path = QPainterPath()
-            sel_path.addPolygon(sel_poly)
-            sel_path.closeSubpath()
-            sel_clipped = sel_path.intersected(canvas_path)
+            sel_item_data = (
+                self._strips[self._selected_index]
+                if self._selected_index < len(self._strips)
+                else None
+            )
+            draw_white = True
+            if sel_item_data and sel_item_data.image:
+                spix = self._pixmaps.get(sel_item_data.image.file_path)
+                if spix and not spix.isNull():
+                    cl = compute_strip_coverage_clearance(
+                        sel_geom,
+                        float(w),
+                        float(h),
+                        float(spix.width()),
+                        float(spix.height()),
+                        sel_item_data.offset_x,
+                        sel_item_data.offset_y,
+                        sel_item_data.scale,
+                        sel_item_data.rotation,
+                    )
+                    if cl <= edge_tol:
+                        draw_white = False
 
-            sel_item = QGraphicsPathItem(sel_clipped, canvas_root)
-            sel_pen = QPen(QColor(255, 255, 255, 215))
-            sel_pen.setWidthF(max(3.0, max(w, h) * 0.0028))
-            sel_item.setPen(sel_pen)
-            sel_item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
-            sel_item.setZValue(30)
+            if draw_white:
+                sel_poly = QPolygonF([QPointF(px, py) for px, py in sel_geom.polygon])
+                sel_path = QPainterPath()
+                sel_path.addPolygon(sel_poly)
+                sel_path.closeSubpath()
+                sel_clipped = sel_path.intersected(canvas_path)
+
+                sel_item = QGraphicsPathItem(sel_clipped, canvas_root)
+                sel_pen = QPen(QColor(255, 255, 255, 215))
+                sel_pen.setWidthF(max(3.0, max(w, h) * 0.0028))
+                sel_item.setPen(sel_pen)
+                sel_item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+                sel_item.setZValue(30)
 
         # Optional Safe Area guide (e.g., YouTube Banner)
         safe = get_safe_area_for_preset(self._grid_settings.aspect_preset)
@@ -350,6 +474,7 @@ class StripCanvasView(QGraphicsView):
             if rendered is not None:
                 wm_qimg, draw_rect = rendered
                 wm_item = QGraphicsPixmapItem(QPixmap.fromImage(wm_qimg), canvas_root)
+                wm_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
                 wm_item.setPos(draw_rect.topLeft())
                 wm_item.setZValue(100)
 

@@ -5,22 +5,34 @@
 <h1 align="center">AstroSlice</h1>
 
 <p align="center">
-  A lightweight cross-platform desktop tool (Windows &amp; macOS Apple Silicon) for creating <strong>diagonal strip collages</strong>, seamless <strong>deep-sky nebula mosaics</strong>, <strong>Instagram carousel splits</strong>, and <strong>high-resolution watermarking</strong> — built with Python, PySide6 (Qt6), and Pillow.
+  A lightweight cross-platform desktop studio (Windows &amp; macOS Apple Silicon) for astrophotography — featuring <strong>4 core layouts</strong> (Diagonal Slice, Nebula Mosaic, Year-End Summary 01–12, and Classic/Bento Grid), <strong>Blurred-Photo Backdrops</strong>, <strong>Instagram Carousel Splits</strong>, <strong>16-bit TIFF</strong> support, and <strong>razor-sharp high-res watermarking</strong>.
 </p>
 
 <p align="center">
-  <img src="assets/showcase.jpg" alt="AstroSlice Astrophotography Diagonal Collage Showcase" width="100%" />
+  <img src="assets/showcase.jpg" alt="AstroSlice Diagonal Strip Collage Showcase" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/showcase_summary.jpg" alt="AstroSlice Year-End Summary 01-12 Showcase" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/showcase_mosaic.jpg" alt="AstroSlice Seamless Nebula Mosaic Showcase" width="100%" />
 </p>
 
 ---
 
 ## Features
 
-- **Uniform Diagonal Strip Grid + Instagram Carousel Split** — Divide any aspect ratio (`Landscape` / `Portrait`, standard ratios, or social media frames like `FB Cover`, `IG Feed`, `TikTok`, `YT Banner`) into `2–15` equal-width diagonal strips (`-45°` to `+45°`). Split wide collages seamlessly into `2–10` Instagram carousel slides (`Match IG 4:5 × N` / `1:1 × N`).
-- **Seamless Nebula Mosaic (Lasso + Feather + Auto-Layout)** — Import deep-sky photos, freehand **Lasso** or **Oval** crop each object, auto-pack with **Target Utilization (%)** & **Spacing**, preview dimmed-photo Voronoi mask expansion, or paint custom expansion areas directly on the canvas with **Draw Expand Lasso** (`Screen` / `Lighten` / `Normal` blend modes + optional catalog labels).
-- **Single Image & Crop Mode** — Crop single photos with aspect-ratio locks (`Free`, `1:1`, `4:5`, `3:4`, `16:9`) and rule-of-thirds guides.
-- **Fast Watermark & Auto-Saved Session** — Supports transparent PNG logos and system-font text with Opacity, Scale, Padding, 9-point anchor grid, free canvas dragging, presets in `config.json`, and automatic Mosaic session restore.
-- **Full-Resolution Export** — Renders directly from original source files at **Original**, **2K**, **4K**, **8K**, or custom `W×H` in lossless **PNG** or **JPG (80%–100%)**.
+- **4 Core Astrophotography Layouts**
+  1. **Diagonal Slice Grid** — Divide any aspect ratio into `2–15` equal-width diagonal strips (`-45°` to `+45°`) with real-time edge-touch blue glow & unfilled frame alerts.
+  2. **Seamless Nebula Mosaic** — Freehand **Lasso** / **Oval** crop each deep-sky object, auto-pack with **Target Utilization (%)**, **Spacing**, selectable **★ Hero** centerpiece, dimmed-photo Voronoi expansion preview, and direct **Draw Expand Lasso** (`Screen` / `Lighten` / `Normal` blends + catalog labels).
+  3. **Year-End Summary (`01–12`)** — Iconic bold typographic numbered collage (`6 / 9 / 12` slots, `2 / 3 / 4` columns, Left/Right number flip, slot reordering, and edge-fill detection).
+  4. **Classic / Bento Grid** — Old-school equal grids (`1×1` to `5×5`) or dynamic **Bento** highlight tiles (`3–12` tiles) with one-click **Shuffle**, adjustable gaps, outer padding, and corner radius.
+- **Solid Color & Blurred-Photo Backdrops** — Every layout supports both solid colors and smooth ambient blurred-photo backdrops with adjustable **Blur Strength** and **Darken / Dim** controls.
+- **Instagram Carousel Split on All 4 Layouts** — Split any wide collage cleanly into `2–10` Instagram slides with one-click `Match IG 4:5 × N` / `1:1 × N` canvas ratios and live slide preview guides.
+- **Sharp Watermark & Auto-Saved Session** — Supports **Lanczos-resampled PNG logos** and system-font text with Opacity, Scale, Padding, 9-point anchors, free canvas dragging, saved presets (`config.json`), and automatic Mosaic session restore.
+- **Full-Resolution Export + 16-bit TIFF Support** — Opens JPG, PNG, and 8/16/32-bit **TIFF** files and renders directly from originals at **2K**, **4K**, **8K**, or custom `W×H` in lossless **PNG** or **JPG (80%–100%)**.
 - **Color-Neutral Dark UI & Multi-Language** — Neutral `#121212` / `#1e1e1e` workspace with instant **English / 中文 / Tiếng Việt** switching and automatic GitHub Release update alerts.
 
 ---

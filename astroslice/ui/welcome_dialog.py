@@ -7,9 +7,9 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -66,7 +66,7 @@ class WelcomeLayoutDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("welcome_title"))
         self.setModal(True)
-        self.setFixedWidth(560)
+        self.setFixedWidth(680)
         self.chosen_mode: str = "grid"
 
         root = QVBoxLayout(self)
@@ -99,8 +99,8 @@ class WelcomeLayoutDialog(QDialog):
         hdr.addStretch()
         root.addLayout(hdr)
 
-        # Two main layout cards: Slice vs Mosaic
-        cards = QHBoxLayout()
+        # 2x2 Grid of the 4 core layouts
+        cards = QGridLayout()
         cards.setSpacing(12)
 
         slice_card = _LayoutCard(
@@ -109,7 +109,7 @@ class WelcomeLayoutDialog(QDialog):
             tr("welcome_slice_desc"),
             lambda: self._pick("grid"),
         )
-        slice_card.setMinimumHeight(155)
+        slice_card.setMinimumHeight(138)
 
         mosaic_card = _LayoutCard(
             "✦",
@@ -117,18 +117,29 @@ class WelcomeLayoutDialog(QDialog):
             tr("welcome_mosaic_desc"),
             lambda: self._pick("mosaic"),
         )
-        mosaic_card.setMinimumHeight(155)
+        mosaic_card.setMinimumHeight(138)
 
-        cards.addWidget(slice_card, 1)
-        cards.addWidget(mosaic_card, 1)
+        summary_card = _LayoutCard(
+            "12",
+            tr("welcome_summary_title"),
+            tr("welcome_summary_desc"),
+            lambda: self._pick("summary"),
+        )
+        summary_card.setMinimumHeight(138)
+
+        bento_card = _LayoutCard(
+            "▦",
+            tr("welcome_bento_title"),
+            tr("welcome_bento_desc"),
+            lambda: self._pick("bento"),
+        )
+        bento_card.setMinimumHeight(138)
+
+        cards.addWidget(slice_card, 0, 0)
+        cards.addWidget(mosaic_card, 0, 1)
+        cards.addWidget(summary_card, 1, 0)
+        cards.addWidget(bento_card, 1, 1)
         root.addLayout(cards)
-
-        # Secondary option: Single Image / Crop & Watermark
-        single_btn = QPushButton(tr("welcome_single_btn"))
-        single_btn.setProperty("role", "ghost")
-        single_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        single_btn.clicked.connect(lambda: self._pick("single"))
-        root.addWidget(single_btn, alignment=Qt.AlignmentFlag.AlignCenter)
 
     def _pick(self, mode: str) -> None:
         self.chosen_mode = mode

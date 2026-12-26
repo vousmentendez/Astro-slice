@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 
+from .background import paint_canvas_background
 from .geometry import compute_diagonal_strips
 from .image_utils import load_original_pil, pil_to_qimage, qimage_to_pil
 from .models import CropRect, GridSettings, LoadedImage, StripItem, WatermarkConfig
@@ -123,8 +124,14 @@ def render_watermark_layer(
     painter.setOpacity(max(0.0, min(1.0, watermark.opacity / 100.0)))
 
     if watermark.wm_type == "image" and logo_qimage is not None and not logo_qimage.isNull():
-        target = QRectF(shadow_pad, shadow_pad, rect.width(), rect.height())
-        painter.drawImage(target, logo_qimage)
+        # Use Pillow LANCZOS resampling for razor-sharp custom PNG watermarks (no pixelation!)
+        target_w = max(1, round(rect.width()))
+        target_h = max(1, round(rect.height()))
+        logo_pil = qimage_to_pil(logo_qimage)
+        if logo_pil.size != (target_w, target_h):
+            logo_pil = logo_pil.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        sharp_qimg = pil_to_qimage(logo_pil)
+        painter.drawImage(QPointF(shadow_pad, shadow_pad), sharp_qimg)
     elif watermark.wm_type == "text":
         font = build_watermark_font(canvas_w, watermark)
         painter.setFont(font)
@@ -181,6 +188,20 @@ def export_diagonal_grid(
     painter = QPainter(canvas)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    strip_paths = [
+        s.image.file_path for s in strips[: grid_settings.strip_count] if s.image is not None
+    ]
+    paint_canvas_background(
+        painter=painter,
+        width=float(width),
+        height=float(height),
+        bg_mode=grid_settings.bg_mode,
+        bg_color=grid_settings.background_color or "#121212",
+        bg_blur=grid_settings.bg_blur,
+        bg_dim=grid_settings.bg_dim,
+        image_paths=strip_paths,
+    )
 
     strip_geoms, dividers = compute_diagonal_strips(
         float(width), float(height), grid_settings.strip_count, grid_settings.angle
@@ -251,21 +272,7 @@ def export_diagonal_grid(
 
     # Convert to Pillow Image and save (single file or N Instagram carousel slides)
     final_pil = qimage_to_pil(canvas)
-    splits = max(1, min(10, int(carousel_splits)))
-    if splits <= 1:
-        _save_pil_image(final_pil, output_path, fmt, jpeg_quality)
-        return [output_path]
-
-    base, ext = os.path.splitext(output_path)
-    saved_paths: List[str] = []
-    for k in range(splits):
-        x0 = round(k * width / float(splits))
-        x1 = round((k + 1) * width / float(splits))
-        tile = final_pil.crop((x0, 0, max(x0 + 1, x1), height))
-        tile_path = f"{base}_{k + 1}{ext}"
-        _save_pil_image(tile, tile_path, fmt, jpeg_quality)
-        saved_paths.append(tile_path)
-    return saved_paths
+    return save_pil_with_splits(final_pil, output_path, fmt, jpeg_quality, carousel_splits)
 
 
 def export_single_cropped(
@@ -303,6 +310,32 @@ def export_single_cropped(
         cropped = Image.alpha_composite(cropped.convert("RGBA"), overlay)
 
     _save_pil_image(cropped, output_path, fmt, jpeg_quality)
+
+
+def save_pil_with_splits(
+    final_pil: Image.Image,
+    output_path: str,
+    fmt: str,
+    jpeg_quality: int,
+    carousel_splits: int = 1,
+) -> List[str]:
+    """Saves `final_pil` either as 1 file or split cleanly into N Instagram Carousel slides."""
+    splits = max(1, min(10, int(carousel_splits)))
+    if splits <= 1:
+        _save_pil_image(final_pil, output_path, fmt, jpeg_quality)
+        return [output_path]
+
+    width, height = final_pil.size
+    base, ext = os.path.splitext(output_path)
+    saved_paths: List[str] = []
+    for k in range(splits):
+        x0 = round(k * width / float(splits))
+        x1 = round((k + 1) * width / float(splits))
+        tile = final_pil.crop((x0, 0, max(x0 + 1, x1), height))
+        tile_path = f"{base}_{k + 1}{ext}"
+        _save_pil_image(tile, tile_path, fmt, jpeg_quality)
+        saved_paths.append(tile_path)
+    return saved_paths
 
 
 def _save_pil_image(img: Image.Image, output_path: str, fmt: str, jpeg_quality: int) -> None:

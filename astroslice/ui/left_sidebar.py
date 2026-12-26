@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -21,12 +22,22 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..bento_renderer import active_bento_slot_count
 from ..i18n import tr
-from ..models import CropRect, GridSettings, LoadedImage, MosaicItem, MosaicSettings, StripItem
+from ..models import (
+    BentoSettings,
+    BentoSlot,
+    GridSettings,
+    MosaicItem,
+    MosaicSettings,
+    StripItem,
+    SummarySettings,
+    SummarySlot,
+)
+from .background_widget import BackgroundControlWidget
 from .canvas_size_widget import CanvasSizeWidget
+from .carousel_widget import CarouselSplitWidget
 from .widgets import ColorButton, SliderRow, make_divider
-
-CROP_ASPECT_IDS = ["free", "1:1", "4:5", "3:4", "16:9"]
 
 
 class LeftSidebar(QFrame):
@@ -46,12 +57,26 @@ class LeftSidebar(QFrame):
     mosaic_add_requested = Signal()
     mosaic_item_selected = Signal(int)
     mosaic_item_lasso_requested = Signal(int)
+    mosaic_item_hero_requested = Signal(int)
     mosaic_item_removed = Signal(int)
 
-    # Single mode signals
-    single_upload_requested = Signal()
-    crop_aspect_changed = Signal(str)
-    crop_reset_requested = Signal()
+    # Summary (01..12) mode signals
+    summary_settings_changed = Signal(object)  # SummarySettings
+    summary_slot_selected = Signal(int)
+    summary_slot_upload_requested = Signal(int)
+    summary_batch_upload_requested = Signal()
+    summary_slot_flipped = Signal(int)
+    summary_slots_swapped = Signal(int, int)
+    summary_slot_cleared = Signal(int)
+
+    # Bento / Classic Grid mode signals
+    bento_settings_changed = Signal(object)  # BentoSettings
+    bento_shuffle_requested = Signal()
+    bento_slot_selected = Signal(int)
+    bento_slot_upload_requested = Signal(int)
+    bento_batch_upload_requested = Signal()
+    bento_slots_swapped = Signal(int, int)
+    bento_slot_cleared = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -66,10 +91,15 @@ class LeftSidebar(QFrame):
         self._mosaic_settings = MosaicSettings()
         self._mosaic_items: List[MosaicItem] = []
         self._selected_mosaic_idx: Optional[int] = None
+        self._last_mosaic_list_sig: Optional[tuple] = None
 
-        self._single_image: Optional[LoadedImage] = None
-        self._crop_rect = CropRect()
-        self._crop_aspect = "free"
+        self._summary_settings = SummarySettings()
+        self._summary_slots: List[SummarySlot] = []
+        self._selected_summary_idx: Optional[int] = 0
+
+        self._bento_settings = BentoSettings()
+        self._bento_slots: List[BentoSlot] = []
+        self._selected_bento_idx: Optional[int] = 0
         self._syncing = False
 
         outer = QVBoxLayout(self)
@@ -85,7 +115,8 @@ class LeftSidebar(QFrame):
 
         self._build_grid_page()
         self._build_mosaic_page()
-        self._build_single_page()
+        self._build_summary_page()
+        self._build_bento_page()
         self.retranslate_ui()
 
     def _build_grid_page(self) -> None:
@@ -148,6 +179,17 @@ class LeftSidebar(QFrame):
         self._border_color_btn.color_changed.connect(lambda _: self._emit_grid_settings())
         bc_row.addWidget(self._border_color_btn)
         lay.addLayout(bc_row)
+
+        lay.addWidget(make_divider())
+
+        self._grid_bg_widget = BackgroundControlWidget(
+            self._grid_settings.bg_mode,
+            self._grid_settings.background_color,
+            self._grid_settings.bg_blur,
+            self._grid_settings.bg_dim,
+        )
+        self._grid_bg_widget.changed.connect(self._on_grid_bg_changed)
+        lay.addWidget(self._grid_bg_widget)
 
         lay.addWidget(make_divider())
 
@@ -295,26 +337,23 @@ class LeftSidebar(QFrame):
         exp_row.addWidget(self._revert_expand_btn)
         lay.addLayout(exp_row)
 
-        # Space Background Color
-        bg_row = QHBoxLayout()
-        self._mosaic_bg_lbl = QLabel()
-        self._mosaic_bg_lbl.setStyleSheet("color: #a3a3a3;")
-        bg_row.addWidget(self._mosaic_bg_lbl)
-        bg_row.addStretch()
-        for qhex in ("#000000", "#030305", "#090c14"):
-            sw = QPushButton()
-            sw.setFixedSize(18, 18)
-            sw.setToolTip(qhex)
-            sw.setStyleSheet(
-                f"background-color: {qhex}; border: 1px solid #525252; "
-                f"border-radius: 9px; padding: 0;"
-            )
-            sw.clicked.connect(lambda checked=False, h=qhex: self._set_mosaic_bg(h))
-            bg_row.addWidget(sw)
-        self._mosaic_bg_btn = ColorButton(self._mosaic_settings.background_color)
-        self._mosaic_bg_btn.color_changed.connect(lambda _: self._emit_mosaic_settings())
-        bg_row.addWidget(self._mosaic_bg_btn)
-        lay.addLayout(bg_row)
+        lay.addWidget(make_divider())
+
+        self._mosaic_bg_widget = BackgroundControlWidget(
+            self._mosaic_settings.bg_mode,
+            self._mosaic_settings.background_color,
+            self._mosaic_settings.bg_blur,
+            self._mosaic_settings.bg_dim,
+        )
+        self._mosaic_bg_widget.changed.connect(self._on_mosaic_bg_changed)
+        lay.addWidget(self._mosaic_bg_widget)
+
+        lay.addWidget(make_divider())
+
+        self._mosaic_carousel = CarouselSplitWidget(self._mosaic_settings.carousel_splits)
+        self._mosaic_carousel.splits_changed.connect(self._on_mosaic_splits_changed)
+        self._mosaic_carousel.ig_ratio_requested.connect(self._apply_mosaic_ig_ratio)
+        lay.addWidget(self._mosaic_carousel)
 
         lay.addWidget(make_divider())
 
@@ -364,65 +403,271 @@ class LeftSidebar(QFrame):
 
         self._stack.addWidget(page)
 
-    def _build_single_page(self) -> None:
+    def _build_summary_page(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(14, 14, 14, 14)
-        lay.setSpacing(12)
+        lay.setSpacing(10)
 
-        self._single_sec_lbl = QLabel()
-        self._single_sec_lbl.setProperty("role", "section")
-        lay.addWidget(self._single_sec_lbl)
+        self._sum_sec_lbl = QLabel()
+        self._sum_sec_lbl.setProperty("role", "section")
+        lay.addWidget(self._sum_sec_lbl)
 
-        self._single_upload_btn = QPushButton()
-        self._single_upload_btn.clicked.connect(self.single_upload_requested.emit)
-        lay.addWidget(self._single_upload_btn)
-
-        self._single_info_box = QFrame()
-        self._single_info_box.setObjectName("SingleInfoBox")
-        info_lay = QVBoxLayout(self._single_info_box)
-        info_lay.setContentsMargins(10, 8, 10, 8)
-        info_lay.setSpacing(3)
-        self._single_name_lbl = QLabel()
-        self._single_name_lbl.setWordWrap(True)
-        self._single_orig_lbl = QLabel("")
-        self._single_orig_lbl.setProperty("role", "mono")
-        self._single_crop_lbl = QLabel("")
-        self._single_crop_lbl.setProperty("role", "mono")
-        info_lay.addWidget(self._single_name_lbl)
-        info_lay.addWidget(self._single_orig_lbl)
-        info_lay.addWidget(self._single_crop_lbl)
-        lay.addWidget(self._single_info_box)
+        self._sum_size_widget = CanvasSizeWidget(
+            self._summary_settings.aspect_preset,
+            self._summary_settings.orientation,
+            self._summary_settings.custom_width,
+            self._summary_settings.custom_height,
+        )
+        self._sum_size_widget.changed.connect(self._on_summary_size_changed)
+        lay.addWidget(self._sum_size_widget)
 
         lay.addWidget(make_divider())
 
-        crop_hdr = QHBoxLayout()
-        self._crop_sec_lbl = QLabel()
-        self._crop_sec_lbl.setProperty("role", "section")
-        self._crop_reset_btn = QPushButton()
-        self._crop_reset_btn.setProperty("role", "ghost")
-        self._crop_reset_btn.clicked.connect(self.crop_reset_requested.emit)
-        crop_hdr.addWidget(self._crop_sec_lbl)
-        crop_hdr.addStretch()
-        crop_hdr.addWidget(self._crop_reset_btn)
-        lay.addLayout(crop_hdr)
+        # Header title controls
+        self._sum_show_title_chk = QCheckBox()
+        self._sum_show_title_chk.setChecked(self._summary_settings.show_title)
+        self._sum_show_title_chk.toggled.connect(lambda _: self._emit_summary_settings())
+        lay.addWidget(self._sum_show_title_chk)
 
-        crop_grid = QGridLayout()
-        crop_grid.setSpacing(5)
-        self._crop_ar_btns: Dict[str, QPushButton] = {}
-        for idx, cid in enumerate(CROP_ASPECT_IDS):
-            btn = QPushButton(cid)
-            btn.setCheckable(True)
-            btn.clicked.connect(lambda checked=False, c=cid: self.crop_aspect_changed.emit(c))
-            self._crop_ar_btns[cid] = btn
-            crop_grid.addWidget(btn, idx // 3, idx % 3)
-        lay.addLayout(crop_grid)
+        self._sum_title_input = QLineEdit(self._summary_settings.title_text)
+        self._sum_title_input.textChanged.connect(lambda _: self._emit_summary_settings())
+        lay.addWidget(self._sum_title_input)
 
-        self._crop_tip_lbl = QLabel()
-        self._crop_tip_lbl.setProperty("role", "muted")
-        self._crop_tip_lbl.setWordWrap(True)
-        lay.addWidget(self._crop_tip_lbl)
-        lay.addStretch()
+        self._sum_title_font_lbl = QLabel()
+        self._sum_title_font_lbl.setStyleSheet("color: #a3a3a3; font-size: 11px;")
+        lay.addWidget(self._sum_title_font_lbl)
+
+        self._sum_title_font = QFontComboBox()
+        self._sum_title_font.setCurrentFont(QFont(self._summary_settings.title_font_family))
+        self._sum_title_font.currentFontChanged.connect(lambda _: self._emit_summary_settings())
+        lay.addWidget(self._sum_title_font)
+
+        self._sum_title_size_slider = SliderRow(
+            tr("summary_title_size"), 40, 160, 92, step=2, unit="px", default_val=92
+        )
+        self._sum_title_size_slider.value_changed.connect(lambda _: self._emit_summary_settings())
+        lay.addWidget(self._sum_title_size_slider)
+
+        lay.addWidget(make_divider())
+
+        # Slot count (6 / 9 / 12) & Columns (2 / 3 / 4)
+        sc_row = QHBoxLayout()
+        self._sum_slots_lbl = QLabel()
+        self._sum_slots_lbl.setStyleSheet("color: #a3a3a3;")
+        sc_row.addWidget(self._sum_slots_lbl)
+        self._sum_count_group = QButtonGroup(self)
+        self._sum_count_group.setExclusive(True)
+        self._sum_count_btns: Dict[int, QPushButton] = {}
+        for cnt in (6, 9, 12):
+            b = QPushButton(str(cnt))
+            b.setCheckable(True)
+            b.setChecked(cnt == 12)
+            b.setStyleSheet("padding: 3px 8px; font-size: 11px;")
+            self._sum_count_group.addButton(b, cnt)
+            self._sum_count_btns[cnt] = b
+            sc_row.addWidget(b)
+        self._sum_count_group.idClicked.connect(self._on_summary_count_clicked)
+        lay.addLayout(sc_row)
+
+        col_row = QHBoxLayout()
+        self._sum_cols_lbl = QLabel()
+        self._sum_cols_lbl.setStyleSheet("color: #a3a3a3;")
+        col_row.addWidget(self._sum_cols_lbl)
+        self._sum_col_group = QButtonGroup(self)
+        self._sum_col_group.setExclusive(True)
+        self._sum_col_btns: Dict[int, QPushButton] = {}
+        for c in (2, 3, 4):
+            b = QPushButton(str(c))
+            b.setCheckable(True)
+            b.setChecked(c == 3)
+            b.setStyleSheet("padding: 3px 8px; font-size: 11px;")
+            self._sum_col_group.addButton(b, c)
+            self._sum_col_btns[c] = b
+            col_row.addWidget(b)
+        self._sum_col_group.idClicked.connect(self._on_summary_cols_clicked)
+        lay.addLayout(col_row)
+
+        self._sum_num_font_lbl = QLabel()
+        self._sum_num_font_lbl.setStyleSheet("color: #a3a3a3; font-size: 11px;")
+        lay.addWidget(self._sum_num_font_lbl)
+
+        self._sum_num_font = QFontComboBox()
+        self._sum_num_font.setCurrentFont(QFont(self._summary_settings.number_font_family))
+        self._sum_num_font.currentFontChanged.connect(lambda _: self._emit_summary_settings())
+        lay.addWidget(self._sum_num_font)
+
+        self._sum_shade_slider = SliderRow(
+            tr("summary_num_shade"), 0, 80, 38, step=1, unit="%", default_val=38
+        )
+        self._sum_shade_slider.value_changed.connect(lambda _: self._emit_summary_settings())
+        lay.addWidget(self._sum_shade_slider)
+
+        self._sum_gap_slider = SliderRow(
+            tr("summary_gap"), 6, 80, 28, step=1, unit="px", default_val=28
+        )
+        self._sum_gap_slider.value_changed.connect(lambda _: self._emit_summary_settings())
+        lay.addWidget(self._sum_gap_slider)
+
+        lay.addWidget(make_divider())
+
+        self._sum_bg_widget = BackgroundControlWidget(
+            self._summary_settings.bg_mode,
+            self._summary_settings.background_color,
+            self._summary_settings.bg_blur,
+            self._summary_settings.bg_dim,
+        )
+        self._sum_bg_widget.changed.connect(self._on_summary_bg_changed)
+        lay.addWidget(self._sum_bg_widget)
+
+        lay.addWidget(make_divider())
+
+        self._sum_carousel = CarouselSplitWidget(self._summary_settings.carousel_splits)
+        self._sum_carousel.splits_changed.connect(self._on_summary_splits_changed)
+        self._sum_carousel.ig_ratio_requested.connect(self._apply_summary_ig_ratio)
+        lay.addWidget(self._sum_carousel)
+
+        lay.addWidget(make_divider())
+
+        # Slot list 01..12
+        sl_hdr = QHBoxLayout()
+        self._sum_list_title = QLabel()
+        self._sum_list_title.setProperty("role", "section")
+        self._sum_batch_btn = QPushButton()
+        self._sum_batch_btn.clicked.connect(self.summary_batch_upload_requested.emit)
+        sl_hdr.addWidget(self._sum_list_title)
+        sl_hdr.addStretch()
+        sl_hdr.addWidget(self._sum_batch_btn)
+        lay.addLayout(sl_hdr)
+
+        self._sum_list = QListWidget()
+        self._sum_list.setMinimumHeight(190)
+        lay.addWidget(self._sum_list, 1)
+
+        self._stack.addWidget(page)
+
+    def _build_bento_page(self) -> None:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        self._bento_sec_lbl = QLabel()
+        self._bento_sec_lbl.setProperty("role", "section")
+        lay.addWidget(self._bento_sec_lbl)
+
+        self._bento_size_widget = CanvasSizeWidget(
+            self._bento_settings.aspect_preset,
+            self._bento_settings.orientation,
+            self._bento_settings.custom_width,
+            self._bento_settings.custom_height,
+        )
+        self._bento_size_widget.changed.connect(self._on_bento_size_changed)
+        lay.addWidget(self._bento_size_widget)
+
+        lay.addWidget(make_divider())
+
+        # Style toggle: Equal Grid vs Dynamic Bento
+        style_row = QHBoxLayout()
+        style_row.setSpacing(5)
+        self._bento_equal_btn = QPushButton()
+        self._bento_equal_btn.setCheckable(True)
+        self._bento_bento_btn = QPushButton()
+        self._bento_bento_btn.setCheckable(True)
+        self._bento_style_group = QButtonGroup(self)
+        self._bento_style_group.setExclusive(True)
+        self._bento_style_group.addButton(self._bento_equal_btn, 0)
+        self._bento_style_group.addButton(self._bento_bento_btn, 1)
+        self._bento_style_group.idClicked.connect(self._on_bento_style_clicked)
+        style_row.addWidget(self._bento_equal_btn)
+        style_row.addWidget(self._bento_bento_btn)
+        lay.addLayout(style_row)
+
+        # Equal Grid controls (Rows & Cols)
+        self._bento_equal_box = QWidget()
+        eb_lay = QVBoxLayout(self._bento_equal_box)
+        eb_lay.setContentsMargins(0, 0, 0, 0)
+        eb_lay.setSpacing(8)
+        self._bento_rows_slider = SliderRow(
+            tr("bento_rows"), 1, 5, 2, step=1, unit="", default_val=2
+        )
+        self._bento_rows_slider.value_changed.connect(lambda _: self._emit_bento_settings())
+        eb_lay.addWidget(self._bento_rows_slider)
+        self._bento_cols_slider = SliderRow(
+            tr("bento_cols"), 1, 5, 3, step=1, unit="", default_val=3
+        )
+        self._bento_cols_slider.value_changed.connect(lambda _: self._emit_bento_settings())
+        eb_lay.addWidget(self._bento_cols_slider)
+        lay.addWidget(self._bento_equal_box)
+
+        # Dynamic Bento controls (Tile count & Shuffle)
+        self._bento_dyn_box = QWidget()
+        db_lay = QVBoxLayout(self._bento_dyn_box)
+        db_lay.setContentsMargins(0, 0, 0, 0)
+        db_lay.setSpacing(8)
+        self._bento_count_slider = SliderRow(
+            tr("bento_count"), 3, 12, 6, step=1, unit="", default_val=6
+        )
+        self._bento_count_slider.value_changed.connect(lambda _: self._emit_bento_settings())
+        db_lay.addWidget(self._bento_count_slider)
+        self._bento_shuffle_btn = QPushButton()
+        self._bento_shuffle_btn.setProperty("role", "primary")
+        self._bento_shuffle_btn.clicked.connect(self.bento_shuffle_requested.emit)
+        db_lay.addWidget(self._bento_shuffle_btn)
+        lay.addWidget(self._bento_dyn_box)
+
+        self._bento_gap_slider = SliderRow(
+            tr("bento_gap"), 0, 60, 18, step=1, unit="px", default_val=18
+        )
+        self._bento_gap_slider.value_changed.connect(lambda _: self._emit_bento_settings())
+        lay.addWidget(self._bento_gap_slider)
+
+        self._bento_pad_slider = SliderRow(
+            tr("bento_padding"), 0, 80, 24, step=1, unit="px", default_val=24
+        )
+        self._bento_pad_slider.value_changed.connect(lambda _: self._emit_bento_settings())
+        lay.addWidget(self._bento_pad_slider)
+
+        self._bento_rad_slider = SliderRow(
+            tr("bento_radius"), 0, 40, 12, step=1, unit="px", default_val=12
+        )
+        self._bento_rad_slider.value_changed.connect(lambda _: self._emit_bento_settings())
+        lay.addWidget(self._bento_rad_slider)
+
+        lay.addWidget(make_divider())
+
+        self._bento_bg_widget = BackgroundControlWidget(
+            self._bento_settings.bg_mode,
+            self._bento_settings.background_color,
+            self._bento_settings.bg_blur,
+            self._bento_settings.bg_dim,
+        )
+        self._bento_bg_widget.changed.connect(self._on_bento_bg_changed)
+        lay.addWidget(self._bento_bg_widget)
+
+        lay.addWidget(make_divider())
+
+        self._bento_carousel = CarouselSplitWidget(self._bento_settings.carousel_splits)
+        self._bento_carousel.splits_changed.connect(self._on_bento_splits_changed)
+        self._bento_carousel.ig_ratio_requested.connect(self._apply_bento_ig_ratio)
+        lay.addWidget(self._bento_carousel)
+
+        lay.addWidget(make_divider())
+
+        # Tile list
+        bl_hdr = QHBoxLayout()
+        self._bento_list_title = QLabel()
+        self._bento_list_title.setProperty("role", "section")
+        self._bento_batch_btn = QPushButton()
+        self._bento_batch_btn.clicked.connect(self.bento_batch_upload_requested.emit)
+        bl_hdr.addWidget(self._bento_list_title)
+        bl_hdr.addStretch()
+        bl_hdr.addWidget(self._bento_batch_btn)
+        lay.addLayout(bl_hdr)
+
+        self._bento_list = QListWidget()
+        self._bento_list.setMinimumHeight(180)
+        lay.addWidget(self._bento_list, 1)
 
         self._stack.addWidget(page)
 
@@ -434,6 +679,7 @@ class LeftSidebar(QFrame):
         self._angle_slider.set_label(tr("cut_angle"))
         self._border_slider.set_label(tr("border_width"))
         self._bc_lbl.setText(tr("border_color"))
+        self._grid_bg_widget.retranslate_ui()
         self._carousel_sec_lbl.setText(tr("carousel_section"))
         self._split_btns[1].setText(tr("carousel_off"))
         self._btn_ig_45.setText(tr("carousel_match_45"))
@@ -454,7 +700,8 @@ class LeftSidebar(QFrame):
         self._preview_expand_chk.setText(tr("mosaic_preview_expand"))
         self._apply_expand_btn.setText(tr("mosaic_apply_expand"))
         self._revert_expand_btn.setText(tr("mosaic_revert_expand"))
-        self._mosaic_bg_lbl.setText(tr("mosaic_bg_color"))
+        self._mosaic_bg_widget.retranslate_ui()
+        self._mosaic_carousel.retranslate_ui()
         self._labels_sec_lbl.setText(tr("mosaic_labels_section"))
         self._show_labels_chk.setText(tr("mosaic_show_labels"))
         self._label_size_slider.set_label(tr("mosaic_label_size"))
@@ -462,12 +709,37 @@ class LeftSidebar(QFrame):
         self._mosaic_add_btn.setText(tr("mosaic_add_btn"))
         self._mosaic_add_btn.setToolTip(tr("mosaic_add_tip"))
 
-        # Single page
-        self._single_sec_lbl.setText(tr("single_section"))
-        self._crop_sec_lbl.setText(tr("crop_lock_section"))
-        self._crop_reset_btn.setText(tr("crop_full_btn"))
-        self._crop_ar_btns["free"].setText(tr("crop_free"))
-        self._crop_tip_lbl.setText(tr("crop_tip"))
+        # Summary page
+        self._sum_sec_lbl.setText(tr("summary_section"))
+        self._sum_size_widget.retranslate_ui()
+        self._sum_show_title_chk.setText(tr("summary_show_title"))
+        self._sum_title_input.setPlaceholderText(tr("summary_title_placeholder"))
+        self._sum_title_font_lbl.setText(tr("summary_title_font"))
+        self._sum_title_size_slider.set_label(tr("summary_title_size"))
+        self._sum_slots_lbl.setText(tr("summary_slots_count"))
+        self._sum_cols_lbl.setText(tr("summary_cols"))
+        self._sum_num_font_lbl.setText(tr("summary_num_font"))
+        self._sum_shade_slider.set_label(tr("summary_num_shade"))
+        self._sum_gap_slider.set_label(tr("summary_gap"))
+        self._sum_bg_widget.retranslate_ui()
+        self._sum_carousel.retranslate_ui()
+        self._sum_batch_btn.setText(tr("batch_add_btn"))
+
+        # Bento page
+        self._bento_sec_lbl.setText(tr("bento_section"))
+        self._bento_size_widget.retranslate_ui()
+        self._bento_equal_btn.setText(tr("bento_style_equal"))
+        self._bento_bento_btn.setText(tr("bento_style_bento"))
+        self._bento_rows_slider.set_label(tr("bento_rows"))
+        self._bento_cols_slider.set_label(tr("bento_cols"))
+        self._bento_count_slider.set_label(tr("bento_count"))
+        self._bento_shuffle_btn.setText(tr("bento_shuffle"))
+        self._bento_gap_slider.set_label(tr("bento_gap"))
+        self._bento_pad_slider.set_label(tr("bento_padding"))
+        self._bento_rad_slider.set_label(tr("bento_radius"))
+        self._bento_bg_widget.retranslate_ui()
+        self._bento_carousel.retranslate_ui()
+        self._bento_batch_btn.setText(tr("batch_add_btn"))
 
         self.set_grid_state(
             self._grid_settings, self._strips, self._pixmaps, self._selected_strip_idx
@@ -475,10 +747,15 @@ class LeftSidebar(QFrame):
         self.set_mosaic_state(
             self._mosaic_settings, self._mosaic_items, self._pixmaps, self._selected_mosaic_idx
         )
-        self.set_single_state(self._single_image, self._crop_rect, self._crop_aspect)
+        self.set_summary_state(
+            self._summary_settings, self._summary_slots, self._pixmaps, self._selected_summary_idx
+        )
+        self.set_bento_state(
+            self._bento_settings, self._bento_slots, self._pixmaps, self._selected_bento_idx
+        )
 
     def set_mode(self, mode: str) -> None:
-        idx = {"grid": 0, "mosaic": 1, "single": 2}.get(mode, 0)
+        idx = {"grid": 0, "mosaic": 1, "summary": 2, "bento": 3}.get(mode, 0)
         self._stack.setCurrentIndex(idx)
 
     def set_grid_state(
@@ -499,6 +776,9 @@ class LeftSidebar(QFrame):
             border_width=settings.border_width,
             border_color=settings.border_color,
             background_color=settings.background_color,
+            bg_mode=settings.bg_mode,
+            bg_blur=settings.bg_blur,
+            bg_dim=settings.bg_dim,
             carousel_splits=settings.carousel_splits,
         )
         self._strips = strips
@@ -515,6 +795,9 @@ class LeftSidebar(QFrame):
         self._angle_slider.set_value(settings.angle, emit=False)
         self._border_slider.set_value(settings.border_width, emit=False)
         self._border_color_btn.set_color(settings.border_color, emit=False)
+        self._grid_bg_widget.set_state(
+            settings.bg_mode, settings.background_color, settings.bg_blur, settings.bg_dim
+        )
         self._split_group.blockSignals(True)
         btn_s = self._split_btns.get(settings.carousel_splits)
         if btn_s is not None:
@@ -629,7 +912,12 @@ class LeftSidebar(QFrame):
             custom_width=settings.custom_width,
             custom_height=settings.custom_height,
             background_color=settings.background_color,
+            bg_mode=settings.bg_mode,
+            bg_blur=settings.bg_blur,
+            bg_dim=settings.bg_dim,
+            carousel_splits=settings.carousel_splits,
             layout_style=settings.layout_style,
+            hero_item_id=settings.hero_item_id,
             target_utilization=settings.target_utilization,
             spacing=settings.spacing,
             preview_expand=settings.preview_expand,
@@ -667,13 +955,33 @@ class LeftSidebar(QFrame):
 
         self._apply_expand_btn.setEnabled(has_proposal and not is_expanded)
         self._revert_expand_btn.setVisible(is_expanded)
-        self._mosaic_bg_btn.set_color(settings.background_color, emit=False)
+        self._mosaic_bg_widget.set_state(
+            settings.bg_mode, settings.background_color, settings.bg_blur, settings.bg_dim
+        )
+        self._mosaic_carousel.set_splits(settings.carousel_splits)
         self._show_labels_chk.setChecked(settings.show_labels)
         self._label_font_combo.setCurrentFont(QFont(settings.label_font_family))
         self._label_size_slider.set_value(settings.label_font_size, emit=False)
         self._label_opacity_slider.set_value(settings.label_opacity, emit=False)
 
         self._mosaic_list_title.setText(tr("mosaic_items_title", n=len(items)))
+
+        # Resolve active hero item_id (defaults to first item when unset)
+        active_hero_id = settings.hero_item_id
+        if items and not any(it.item_id == active_hero_id for it in items):
+            active_hero_id = items[0].item_id
+
+        # Skip destroying & recreating QListWidget rows/thumbnails if list content didn't change!
+        list_sig = (
+            tuple((it.item_id, it.label.strip() or it.image.name) for it in items),
+            active_hero_id,
+            selected_index,
+        )
+        if list_sig == self._last_mosaic_list_sig:
+            self._syncing = False
+            return
+        self._last_mosaic_list_sig = list_sig
+
         self._mosaic_list.clear()
 
         for i, mitem in enumerate(items):
@@ -681,7 +989,7 @@ class LeftSidebar(QFrame):
             row = QWidget()
             r_lay = QHBoxLayout(row)
             r_lay.setContentsMargins(4, 3, 4, 3)
-            r_lay.setSpacing(6)
+            r_lay.setSpacing(5)
 
             thumb = QLabel()
             thumb.setFixedSize(32, 32)
@@ -709,9 +1017,24 @@ class LeftSidebar(QFrame):
             )
             r_lay.addWidget(sel_btn, 1)
 
+            is_hero = mitem.item_id == active_hero_id
+            hero_btn = QPushButton("★")
+            hero_btn.setProperty("role", "icon")
+            hero_btn.setFixedSize(22, 22)
+            hero_btn.setToolTip(tr("mosaic_hero_tip"))
+            if is_hero:
+                hero_btn.setStyleSheet(
+                    "background-color: #3d3012; color: #fbbf24; "
+                    "border: 1px solid #b45309; border-radius: 5px; padding: 0px;"
+                )
+            hero_btn.clicked.connect(
+                lambda checked=False, idx=i: self.mosaic_item_hero_requested.emit(idx)
+            )
+            r_lay.addWidget(hero_btn)
+
             lasso_btn = QPushButton("✂")
             lasso_btn.setProperty("role", "icon")
-            lasso_btn.setFixedSize(26, 22)
+            lasso_btn.setFixedSize(24, 22)
             lasso_btn.setToolTip(tr("mosaic_open_lasso"))
             lasso_btn.clicked.connect(
                 lambda checked=False, idx=i: self.mosaic_item_lasso_requested.emit(idx)
@@ -720,7 +1043,7 @@ class LeftSidebar(QFrame):
 
             del_btn = QPushButton("✕")
             del_btn.setProperty("role", "icon-danger")
-            del_btn.setFixedSize(22, 22)
+            del_btn.setFixedSize(20, 22)
             del_btn.setToolTip(tr("strip_clear_tip"))
             del_btn.clicked.connect(
                 lambda checked=False, idx=i: self.mosaic_item_removed.emit(idx)
@@ -735,35 +1058,429 @@ class LeftSidebar(QFrame):
 
         self._syncing = False
 
-    def set_single_state(
+    def set_summary_state(
         self,
-        image: Optional[LoadedImage],
-        crop: CropRect,
-        aspect_preset: str,
+        settings: SummarySettings,
+        slots: List[SummarySlot],
+        pixmaps: Dict[str, QPixmap],
+        selected_index: Optional[int],
     ) -> None:
-        self._single_image = image
-        self._crop_rect = crop
-        self._crop_aspect = aspect_preset
-
-        self._single_upload_btn.setText(
-            tr("single_change_btn") if image else tr("single_open_btn")
+        self._syncing = True
+        self._summary_settings = SummarySettings(
+            aspect_preset=settings.aspect_preset,
+            orientation=settings.orientation,
+            custom_width=settings.custom_width,
+            custom_height=settings.custom_height,
+            slot_count=settings.slot_count,
+            columns=settings.columns,
+            show_title=settings.show_title,
+            title_text=settings.title_text,
+            title_font_family=settings.title_font_family,
+            title_size=settings.title_size,
+            title_color=settings.title_color,
+            number_font_family=settings.number_font_family,
+            number_shade=settings.number_shade,
+            cell_gap=settings.cell_gap,
+            background_color=settings.background_color,
+            bg_mode=settings.bg_mode,
+            bg_blur=settings.bg_blur,
+            bg_dim=settings.bg_dim,
+            carousel_splits=settings.carousel_splits,
         )
-        if image:
-            cw = round(crop.width * image.natural_width)
-            ch = round(crop.height * image.natural_height)
-            self._single_name_lbl.setText(image.name)
-            self._single_orig_lbl.setText(
-                tr("orig_dims", w=image.natural_width, h=image.natural_height)
-            )
-            self._single_crop_lbl.setText(tr("crop_dims", w=cw, h=ch))
-        else:
-            self._single_name_lbl.setText(tr("no_image"))
-            self._single_orig_lbl.setText("")
-            self._single_crop_lbl.setText("")
+        self._summary_slots = slots
+        self._pixmaps = pixmaps
+        self._selected_summary_idx = selected_index
 
-        for cid, btn in self._crop_ar_btns.items():
-            btn.setChecked(cid == aspect_preset)
-            btn.setEnabled(image is not None)
+        self._sum_size_widget.set_state(
+            settings.aspect_preset,
+            settings.orientation,
+            settings.custom_width,
+            settings.custom_height,
+        )
+        self._sum_show_title_chk.setChecked(settings.show_title)
+        if self._sum_title_input.text() != settings.title_text:
+            self._sum_title_input.setText(settings.title_text)
+        self._sum_title_font.setCurrentFont(QFont(settings.title_font_family))
+        self._sum_title_size_slider.set_value(settings.title_size, emit=False)
+
+        self._sum_count_group.blockSignals(True)
+        if settings.slot_count in self._sum_count_btns:
+            self._sum_count_btns[settings.slot_count].setChecked(True)
+        self._sum_count_group.blockSignals(False)
+
+        self._sum_col_group.blockSignals(True)
+        if settings.columns in self._sum_col_btns:
+            self._sum_col_btns[settings.columns].setChecked(True)
+        self._sum_col_group.blockSignals(False)
+
+        self._sum_num_font.setCurrentFont(QFont(settings.number_font_family))
+        self._sum_shade_slider.set_value(settings.number_shade, emit=False)
+        self._sum_gap_slider.set_value(settings.cell_gap, emit=False)
+        self._sum_bg_widget.set_state(
+            settings.bg_mode, settings.background_color, settings.bg_blur, settings.bg_dim
+        )
+        self._sum_carousel.set_splits(settings.carousel_splits)
+
+        visible = slots[: settings.slot_count]
+        filled = sum(1 for s in visible if s.image is not None)
+        self._sum_list_title.setText(tr("summary_slots_title", filled=filled, total=len(visible)))
+
+        self._sum_list.clear()
+        for i, slot in enumerate(visible):
+            item = QListWidgetItem()
+            row = QWidget()
+            r_lay = QHBoxLayout(row)
+            r_lay.setContentsMargins(4, 3, 4, 3)
+            r_lay.setSpacing(5)
+
+            thumb = QLabel()
+            thumb.setFixedSize(30, 30)
+            thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            thumb.setStyleSheet(
+                "background-color: #1c1c1c; border: 1px solid #303030; "
+                "border-radius: 4px; color: #9a9a9a; font-size: 10px; font-weight: 700;"
+            )
+            if slot.image and slot.image.file_path in pixmaps:
+                thumb.setPixmap(
+                    pixmaps[slot.image.file_path].scaled(
+                        30,
+                        30,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+            else:
+                thumb.setText(slot.number_text)
+            r_lay.addWidget(thumb)
+
+            label_txt = f"{slot.number_text} · {slot.image.name}" if slot.image else f"{slot.number_text}"
+            sel_btn = QPushButton(label_txt)
+            sel_btn.setProperty("role", "ghost")
+            sel_btn.setStyleSheet("text-align: left; padding: 2px 4px; font-size: 11px;")
+            sel_btn.clicked.connect(lambda checked=False, idx=i: self.summary_slot_selected.emit(idx))
+            r_lay.addWidget(sel_btn, 1)
+
+            add_btn = QPushButton("+")
+            add_btn.setProperty("role", "icon")
+            add_btn.setFixedSize(22, 22)
+            add_btn.clicked.connect(
+                lambda checked=False, idx=i: self.summary_slot_upload_requested.emit(idx)
+            )
+            r_lay.addWidget(add_btn)
+
+            flip_btn = QPushButton("⇄")
+            flip_btn.setProperty("role", "icon")
+            flip_btn.setFixedSize(20, 22)
+            flip_btn.setToolTip(tr("summary_flip_side"))
+            flip_btn.clicked.connect(lambda checked=False, idx=i: self.summary_slot_flipped.emit(idx))
+            r_lay.addWidget(flip_btn)
+
+            up_btn = QPushButton("↑")
+            up_btn.setProperty("role", "icon")
+            up_btn.setFixedSize(19, 22)
+            up_btn.setEnabled(i > 0)
+            up_btn.setToolTip(tr("strip_up_tip"))
+            up_btn.clicked.connect(
+                lambda checked=False, idx=i: self.summary_slots_swapped.emit(idx, idx - 1)
+            )
+            r_lay.addWidget(up_btn)
+
+            dn_btn = QPushButton("↓")
+            dn_btn.setProperty("role", "icon")
+            dn_btn.setFixedSize(19, 22)
+            dn_btn.setEnabled(i < len(visible) - 1)
+            dn_btn.setToolTip(tr("strip_down_tip"))
+            dn_btn.clicked.connect(
+                lambda checked=False, idx=i: self.summary_slots_swapped.emit(idx, idx + 1)
+            )
+            r_lay.addWidget(dn_btn)
+
+            if slot.image is not None:
+                clr_btn = QPushButton("✕")
+                clr_btn.setProperty("role", "icon-danger")
+                clr_btn.setFixedSize(20, 22)
+                clr_btn.clicked.connect(
+                    lambda checked=False, idx=i: self.summary_slot_cleared.emit(idx)
+                )
+                r_lay.addWidget(clr_btn)
+
+            item.setSizeHint(row.sizeHint())
+            self._sum_list.addItem(item)
+            self._sum_list.setItemWidget(item, row)
+            if selected_index == i:
+                item.setSelected(True)
+
+        self._syncing = False
+
+    def _on_summary_size_changed(self, preset_id: str, orientation: str, cw: int, ch: int) -> None:
+        self._summary_settings.aspect_preset = preset_id
+        self._summary_settings.orientation = orientation
+        self._summary_settings.custom_width = cw
+        self._summary_settings.custom_height = ch
+        self._emit_summary_settings()
+
+    def _on_summary_count_clicked(self, cnt: int) -> None:
+        self._summary_settings.slot_count = cnt
+        self._emit_summary_settings()
+
+    def _on_summary_cols_clicked(self, cols: int) -> None:
+        self._summary_settings.columns = cols
+        self._emit_summary_settings()
+
+    def _on_summary_bg_changed(self, bg_mode: str, bg_color: str, bg_blur: int, bg_dim: int) -> None:
+        self._summary_settings.bg_mode = bg_mode
+        self._summary_settings.background_color = bg_color
+        self._summary_settings.bg_blur = bg_blur
+        self._summary_settings.bg_dim = bg_dim
+        self._emit_summary_settings()
+
+    def _on_summary_splits_changed(self, n: int) -> None:
+        self._summary_settings.carousel_splits = n
+        self._emit_summary_settings()
+
+    def _apply_summary_ig_ratio(self, slide_w_ratio: int, slide_h_ratio: int) -> None:
+        n = max(2, self._summary_settings.carousel_splits)
+        total_w = 1080 * n
+        total_h = round(1080 * (slide_h_ratio / float(slide_w_ratio)))
+        self._summary_settings.aspect_preset = "custom"
+        self._summary_settings.orientation = "landscape"
+        self._summary_settings.custom_width = total_w
+        self._summary_settings.custom_height = total_h
+        self._sum_size_widget.set_state("custom", "landscape", total_w, total_h)
+        self._emit_summary_settings()
+
+    def _emit_summary_settings(self) -> None:
+        if self._syncing:
+            return
+        ss = SummarySettings(
+            aspect_preset=self._summary_settings.aspect_preset,
+            orientation=self._summary_settings.orientation,
+            custom_width=self._summary_settings.custom_width,
+            custom_height=self._summary_settings.custom_height,
+            slot_count=self._summary_settings.slot_count,
+            columns=self._summary_settings.columns,
+            show_title=self._sum_show_title_chk.isChecked(),
+            title_text=self._sum_title_input.text(),
+            title_font_family=self._sum_title_font.currentFont().family(),
+            title_size=round(self._sum_title_size_slider.value()),
+            title_color=self._summary_settings.title_color,
+            number_font_family=self._sum_num_font.currentFont().family(),
+            number_shade=round(self._sum_shade_slider.value()),
+            cell_gap=round(self._sum_gap_slider.value()),
+            background_color=self._summary_settings.background_color,
+            bg_mode=self._summary_settings.bg_mode,
+            bg_blur=self._summary_settings.bg_blur,
+            bg_dim=self._summary_settings.bg_dim,
+            carousel_splits=self._summary_settings.carousel_splits,
+        )
+        self._summary_settings = ss
+        self.summary_settings_changed.emit(ss)
+
+    def set_bento_state(
+        self,
+        settings: BentoSettings,
+        slots: List[BentoSlot],
+        pixmaps: Dict[str, QPixmap],
+        selected_index: Optional[int],
+    ) -> None:
+        self._syncing = True
+        self._bento_settings = BentoSettings(
+            aspect_preset=settings.aspect_preset,
+            orientation=settings.orientation,
+            custom_width=settings.custom_width,
+            custom_height=settings.custom_height,
+            style=settings.style,
+            rows=settings.rows,
+            cols=settings.cols,
+            bento_count=settings.bento_count,
+            bento_seed=settings.bento_seed,
+            gap=settings.gap,
+            outer_padding=settings.outer_padding,
+            corner_radius=settings.corner_radius,
+            background_color=settings.background_color,
+            bg_mode=settings.bg_mode,
+            bg_blur=settings.bg_blur,
+            bg_dim=settings.bg_dim,
+            carousel_splits=settings.carousel_splits,
+        )
+        self._bento_slots = slots
+        self._pixmaps = pixmaps
+        self._selected_bento_idx = selected_index
+
+        self._bento_size_widget.set_state(
+            settings.aspect_preset,
+            settings.orientation,
+            settings.custom_width,
+            settings.custom_height,
+        )
+        is_bento = settings.style == "bento"
+        self._bento_style_group.blockSignals(True)
+        self._bento_bento_btn.setChecked(is_bento)
+        self._bento_equal_btn.setChecked(not is_bento)
+        self._bento_style_group.blockSignals(False)
+        self._bento_equal_box.setVisible(not is_bento)
+        self._bento_dyn_box.setVisible(is_bento)
+
+        self._bento_rows_slider.set_value(settings.rows, emit=False)
+        self._bento_cols_slider.set_value(settings.cols, emit=False)
+        self._bento_count_slider.set_value(settings.bento_count, emit=False)
+        self._bento_gap_slider.set_value(settings.gap, emit=False)
+        self._bento_pad_slider.set_value(settings.outer_padding, emit=False)
+        self._bento_rad_slider.set_value(settings.corner_radius, emit=False)
+        self._bento_bg_widget.set_state(
+            settings.bg_mode, settings.background_color, settings.bg_blur, settings.bg_dim
+        )
+        self._bento_carousel.set_splits(settings.carousel_splits)
+
+        active_n = active_bento_slot_count(settings)
+        visible = slots[:active_n]
+        filled = sum(1 for s in visible if s.image is not None)
+        self._bento_list_title.setText(tr("bento_slots_title", filled=filled, total=len(visible)))
+
+        self._bento_list.clear()
+        for i, slot in enumerate(visible):
+            item = QListWidgetItem()
+            row = QWidget()
+            r_lay = QHBoxLayout(row)
+            r_lay.setContentsMargins(4, 3, 4, 3)
+            r_lay.setSpacing(5)
+
+            thumb = QLabel()
+            thumb.setFixedSize(30, 30)
+            thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            thumb.setStyleSheet(
+                "background-color: #1c1c1c; border: 1px solid #303030; "
+                "border-radius: 4px; color: #9a9a9a; font-size: 10px; font-weight: 700;"
+            )
+            if slot.image and slot.image.file_path in pixmaps:
+                thumb.setPixmap(
+                    pixmaps[slot.image.file_path].scaled(
+                        30,
+                        30,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+            else:
+                thumb.setText(f"#{i + 1}")
+            r_lay.addWidget(thumb)
+
+            label_txt = f"#{i + 1} · {slot.image.name}" if slot.image else f"#{i + 1}"
+            sel_btn = QPushButton(label_txt)
+            sel_btn.setProperty("role", "ghost")
+            sel_btn.setStyleSheet("text-align: left; padding: 2px 4px; font-size: 11px;")
+            sel_btn.clicked.connect(lambda checked=False, idx=i: self.bento_slot_selected.emit(idx))
+            r_lay.addWidget(sel_btn, 1)
+
+            add_btn = QPushButton("+")
+            add_btn.setProperty("role", "icon")
+            add_btn.setFixedSize(22, 22)
+            add_btn.clicked.connect(
+                lambda checked=False, idx=i: self.bento_slot_upload_requested.emit(idx)
+            )
+            r_lay.addWidget(add_btn)
+
+            up_btn = QPushButton("↑")
+            up_btn.setProperty("role", "icon")
+            up_btn.setFixedSize(20, 22)
+            up_btn.setEnabled(i > 0)
+            up_btn.clicked.connect(
+                lambda checked=False, idx=i: self.bento_slots_swapped.emit(idx, idx - 1)
+            )
+            r_lay.addWidget(up_btn)
+
+            dn_btn = QPushButton("↓")
+            dn_btn.setProperty("role", "icon")
+            dn_btn.setFixedSize(20, 22)
+            dn_btn.setEnabled(i < len(visible) - 1)
+            dn_btn.clicked.connect(
+                lambda checked=False, idx=i: self.bento_slots_swapped.emit(idx, idx + 1)
+            )
+            r_lay.addWidget(dn_btn)
+
+            if slot.image is not None:
+                clr_btn = QPushButton("✕")
+                clr_btn.setProperty("role", "icon-danger")
+                clr_btn.setFixedSize(20, 22)
+                clr_btn.clicked.connect(
+                    lambda checked=False, idx=i: self.bento_slot_cleared.emit(idx)
+                )
+                r_lay.addWidget(clr_btn)
+
+            item.setSizeHint(row.sizeHint())
+            self._bento_list.addItem(item)
+            self._bento_list.setItemWidget(item, row)
+            if selected_index == i:
+                item.setSelected(True)
+
+        self._syncing = False
+
+    def _on_bento_size_changed(self, preset_id: str, orientation: str, cw: int, ch: int) -> None:
+        self._bento_settings.aspect_preset = preset_id
+        self._bento_settings.orientation = orientation
+        self._bento_settings.custom_width = cw
+        self._bento_settings.custom_height = ch
+        self._emit_bento_settings()
+
+    def _on_bento_style_clicked(self, idx: int) -> None:
+        self._bento_settings.style = "bento" if idx == 1 else "equal"
+        self._bento_equal_box.setVisible(idx == 0)
+        self._bento_dyn_box.setVisible(idx == 1)
+        self._emit_bento_settings()
+
+    def _on_bento_bg_changed(self, bg_mode: str, bg_color: str, bg_blur: int, bg_dim: int) -> None:
+        self._bento_settings.bg_mode = bg_mode
+        self._bento_settings.background_color = bg_color
+        self._bento_settings.bg_blur = bg_blur
+        self._bento_settings.bg_dim = bg_dim
+        self._emit_bento_settings()
+
+    def _on_bento_splits_changed(self, n: int) -> None:
+        self._bento_settings.carousel_splits = n
+        self._emit_bento_settings()
+
+    def _apply_bento_ig_ratio(self, slide_w_ratio: int, slide_h_ratio: int) -> None:
+        n = max(2, self._bento_settings.carousel_splits)
+        total_w = 1080 * n
+        total_h = round(1080 * (slide_h_ratio / float(slide_w_ratio)))
+        self._bento_settings.aspect_preset = "custom"
+        self._bento_settings.orientation = "landscape"
+        self._bento_settings.custom_width = total_w
+        self._bento_settings.custom_height = total_h
+        self._bento_size_widget.set_state("custom", "landscape", total_w, total_h)
+        self._emit_bento_settings()
+
+    def _emit_bento_settings(self) -> None:
+        if self._syncing:
+            return
+        bs = BentoSettings(
+            aspect_preset=self._bento_settings.aspect_preset,
+            orientation=self._bento_settings.orientation,
+            custom_width=self._bento_settings.custom_width,
+            custom_height=self._bento_settings.custom_height,
+            style=self._bento_settings.style,
+            rows=round(self._bento_rows_slider.value()),
+            cols=round(self._bento_cols_slider.value()),
+            bento_count=round(self._bento_count_slider.value()),
+            bento_seed=self._bento_settings.bento_seed,
+            gap=round(self._bento_gap_slider.value()),
+            outer_padding=round(self._bento_pad_slider.value()),
+            corner_radius=round(self._bento_rad_slider.value()),
+            background_color=self._bento_settings.background_color,
+            bg_mode=self._bento_settings.bg_mode,
+            bg_blur=self._bento_settings.bg_blur,
+            bg_dim=self._bento_settings.bg_dim,
+            carousel_splits=self._bento_settings.carousel_splits,
+        )
+        self._bento_settings = bs
+        self.bento_settings_changed.emit(bs)
+
+    def _on_grid_bg_changed(self, bg_mode: str, bg_color: str, bg_blur: int, bg_dim: int) -> None:
+        self._grid_settings.bg_mode = bg_mode
+        self._grid_settings.background_color = bg_color
+        self._grid_settings.bg_blur = bg_blur
+        self._grid_settings.bg_dim = bg_dim
+        self._emit_grid_settings()
 
     # --- Internal Emitters ---
     def _on_grid_size_changed(self, preset_id: str, orientation: str, cw: int, ch: int) -> None:
@@ -807,6 +1524,9 @@ class LeftSidebar(QFrame):
             border_width=round(self._border_slider.value()),
             border_color=self._border_color_btn.color(),
             background_color=self._grid_settings.background_color,
+            bg_mode=self._grid_settings.bg_mode,
+            bg_blur=self._grid_settings.bg_blur,
+            bg_dim=self._grid_settings.bg_dim,
             carousel_splits=self._grid_settings.carousel_splits,
         )
         self._grid_settings = gs
@@ -824,8 +1544,26 @@ class LeftSidebar(QFrame):
         self._mosaic_settings.layout_style = styles[idx]
         self._emit_mosaic_settings()
 
-    def _set_mosaic_bg(self, hex_color: str) -> None:
-        self._mosaic_bg_btn.set_color(hex_color, emit=False)
+    def _on_mosaic_bg_changed(self, bg_mode: str, bg_color: str, bg_blur: int, bg_dim: int) -> None:
+        self._mosaic_settings.bg_mode = bg_mode
+        self._mosaic_settings.background_color = bg_color
+        self._mosaic_settings.bg_blur = bg_blur
+        self._mosaic_settings.bg_dim = bg_dim
+        self._emit_mosaic_settings()
+
+    def _on_mosaic_splits_changed(self, n: int) -> None:
+        self._mosaic_settings.carousel_splits = n
+        self._emit_mosaic_settings()
+
+    def _apply_mosaic_ig_ratio(self, slide_w_ratio: int, slide_h_ratio: int) -> None:
+        n = max(2, self._mosaic_settings.carousel_splits)
+        total_w = 1080 * n
+        total_h = round(1080 * (slide_h_ratio / float(slide_w_ratio)))
+        self._mosaic_settings.aspect_preset = "custom"
+        self._mosaic_settings.orientation = "landscape"
+        self._mosaic_settings.custom_width = total_w
+        self._mosaic_settings.custom_height = total_h
+        self._mosaic_size_widget.set_state("custom", "landscape", total_w, total_h)
         self._emit_mosaic_settings()
 
     def _emit_mosaic_settings(self) -> None:
@@ -836,8 +1574,13 @@ class LeftSidebar(QFrame):
             orientation=self._mosaic_settings.orientation,
             custom_width=self._mosaic_settings.custom_width,
             custom_height=self._mosaic_settings.custom_height,
-            background_color=self._mosaic_bg_btn.color(),
+            background_color=self._mosaic_settings.background_color,
+            bg_mode=self._mosaic_settings.bg_mode,
+            bg_blur=self._mosaic_settings.bg_blur,
+            bg_dim=self._mosaic_settings.bg_dim,
+            carousel_splits=self._mosaic_settings.carousel_splits,
             layout_style=self._mosaic_settings.layout_style,
+            hero_item_id=self._mosaic_settings.hero_item_id,
             target_utilization=round(self._util_slider.value(), 1),
             spacing=round(self._spacing_slider.value(), 1),
             preview_expand=self._preview_expand_chk.isChecked(),

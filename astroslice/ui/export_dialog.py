@@ -20,19 +20,29 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..exporter import export_diagonal_grid, export_single_cropped, render_watermark_layer
-from ..geometry import compute_dims_for_long_edge, get_grid_aspect_ratio, get_mosaic_aspect_ratio
+from ..bento_renderer import active_bento_slot_count, export_bento
+from ..exporter import export_diagonal_grid, render_watermark_layer
+from ..geometry import (
+    compute_dims_for_long_edge,
+    get_bento_aspect_ratio,
+    get_grid_aspect_ratio,
+    get_mosaic_aspect_ratio,
+    get_summary_aspect_ratio,
+)
 from ..i18n import tr
 from ..models import (
-    CropRect,
+    BentoSettings,
+    BentoSlot,
     GridSettings,
-    LoadedImage,
     MosaicItem,
     MosaicSettings,
     StripItem,
+    SummarySettings,
+    SummarySlot,
     WatermarkConfig,
 )
 from ..mosaic_renderer import export_mosaic
+from ..summary_renderer import export_summary
 from .widgets import SliderRow, make_divider
 
 PRESET_LONG_EDGES = {
@@ -56,8 +66,10 @@ class _ExportWorker(QThread):
         strips: List[StripItem],
         mosaic_settings: MosaicSettings,
         mosaic_items: List[MosaicItem],
-        single_image: Optional[LoadedImage],
-        crop: CropRect,
+        summary_settings: SummarySettings,
+        summary_slots: List[SummarySlot],
+        bento_settings: BentoSettings,
+        bento_slots: List[BentoSlot],
         watermark_layer: Optional[Tuple[QImage, QRectF]],
         fmt: str,
         jpeg_quality: int,
@@ -72,8 +84,10 @@ class _ExportWorker(QThread):
         self._strips = strips
         self._mosaic_settings = mosaic_settings
         self._mosaic_items = mosaic_items
-        self._single_image = single_image
-        self._crop = crop
+        self._summary_settings = summary_settings
+        self._summary_slots = summary_slots
+        self._bento_settings = bento_settings
+        self._bento_slots = bento_slots
         self._watermark_layer = watermark_layer
         self._fmt = fmt
         self._jpeg_quality = jpeg_quality
@@ -96,7 +110,7 @@ class _ExportWorker(QThread):
                 self.finished_ok.emit("\n".join(saved))
                 return
             elif self._mode == "mosaic":
-                export_mosaic(
+                saved = export_mosaic(
                     output_path=self._output_path,
                     width=self._width,
                     height=self._height,
@@ -105,21 +119,33 @@ class _ExportWorker(QThread):
                     watermark_layer=self._watermark_layer,
                     fmt=self._fmt,
                     jpeg_quality=self._jpeg_quality,
+                    carousel_splits=self._carousel_splits,
                 )
-            else:
-                if self._single_image is None:
-                    raise RuntimeError("No image to export.")
-                export_single_cropped(
+            elif self._mode == "summary":
+                saved = export_summary(
                     output_path=self._output_path,
                     width=self._width,
                     height=self._height,
-                    image_meta=self._single_image,
-                    crop=self._crop,
+                    settings=self._summary_settings,
+                    slots=self._summary_slots,
                     watermark_layer=self._watermark_layer,
                     fmt=self._fmt,
                     jpeg_quality=self._jpeg_quality,
+                    carousel_splits=self._carousel_splits,
                 )
-            self.finished_ok.emit(self._output_path)
+            else:
+                saved = export_bento(
+                    output_path=self._output_path,
+                    width=self._width,
+                    height=self._height,
+                    settings=self._bento_settings,
+                    slots=self._bento_slots,
+                    watermark_layer=self._watermark_layer,
+                    fmt=self._fmt,
+                    jpeg_quality=self._jpeg_quality,
+                    carousel_splits=self._carousel_splits,
+                )
+            self.finished_ok.emit("\n".join(saved))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -132,8 +158,10 @@ class ExportDialog(QDialog):
         strips: List[StripItem],
         mosaic_settings: MosaicSettings,
         mosaic_items: List[MosaicItem],
-        single_image: Optional[LoadedImage],
-        crop: CropRect,
+        summary_settings: SummarySettings,
+        summary_slots: List[SummarySlot],
+        bento_settings: BentoSettings,
+        bento_slots: List[BentoSlot],
         watermark: WatermarkConfig,
         logo_pixmap: Optional[QPixmap],
         parent: Optional[QWidget] = None,
@@ -148,25 +176,27 @@ class ExportDialog(QDialog):
         self._strips = strips
         self._mosaic_settings = mosaic_settings
         self._mosaic_items = mosaic_items
-        self._single_image = single_image
-        self._crop = crop
+        self._summary_settings = summary_settings
+        self._summary_slots = summary_slots
+        self._bento_settings = bento_settings
+        self._bento_slots = bento_slots
         self._watermark = watermark
         self._logo_pixmap = logo_pixmap
         self._worker: Optional[_ExportWorker] = None
         self._syncing_dims = False
 
-        if mode == "single" and single_image is not None:
-            self._orig_w = max(1, round(crop.width * single_image.natural_width))
-            self._orig_h = max(1, round(crop.height * single_image.natural_height))
-        elif mode == "mosaic":
+        if mode == "mosaic":
             aspect = get_mosaic_aspect_ratio(mosaic_settings)
-            self._orig_w, self._orig_h = compute_dims_for_long_edge(3840, aspect)
+        elif mode == "summary":
+            aspect = get_summary_aspect_ratio(summary_settings)
+        elif mode == "bento":
+            aspect = get_bento_aspect_ratio(bento_settings)
         else:
             aspect = get_grid_aspect_ratio(grid_settings)
-            self._orig_w, self._orig_h = compute_dims_for_long_edge(3840, aspect)
 
+        self._orig_w, self._orig_h = compute_dims_for_long_edge(3840, aspect)
         self._aspect = self._orig_w / max(1, self._orig_h)
-        self._res_preset = "original" if mode == "single" else "4k"
+        self._res_preset = "4k"
         self._format = "jpeg"
 
         self._build_ui()
@@ -197,19 +227,12 @@ class ExportDialog(QDialog):
         res_grid.setSpacing(6)
         self._res_btns: Dict[str, QPushButton] = {}
 
-        options: List[Tuple[str, str]] = []
-        if self._mode == "single":
-            options.append(
-                ("original", tr("export_res_orig", w=self._orig_w, h=self._orig_h))
-            )
-        options.extend(
-            [
-                ("2k", "2K (2560px)"),
-                ("4k", "4K UHD (3840px)"),
-                ("8k", "8K Ultra (7680px)"),
-                ("custom", tr("export_res_custom")),
-            ]
-        )
+        options: List[Tuple[str, str]] = [
+            ("2k", "2K (2560px)"),
+            ("4k", "4K UHD (3840px)"),
+            ("8k", "8K Ultra (7680px)"),
+            ("custom", tr("export_res_custom")),
+        ]
 
         for idx, (pid, label) in enumerate(options):
             btn = QPushButton(label)
@@ -271,20 +294,24 @@ class ExportDialog(QDialog):
         )
         root.addWidget(self._quality_slider)
 
-        # Optional Carousel Split selector in Grid mode
-        self._split_spin: Optional[QSpinBox] = None
-        if self._mode == "grid":
-            sp_row = QHBoxLayout()
-            sp_lbl = QLabel(tr("export_carousel_splits"))
-            sp_lbl.setStyleSheet("color: #a3a3a3;")
-            self._split_spin = QSpinBox()
-            self._split_spin.setRange(1, 10)
-            self._split_spin.setValue(max(1, min(10, self._grid_settings.carousel_splits)))
-            self._split_spin.valueChanged.connect(lambda _: self._update_dim_summary())
-            sp_row.addWidget(sp_lbl)
-            sp_row.addStretch()
-            sp_row.addWidget(self._split_spin)
-            root.addLayout(sp_row)
+        # Instagram Carousel Split selector for ALL 4 layouts
+        init_splits = {
+            "grid": self._grid_settings.carousel_splits,
+            "mosaic": self._mosaic_settings.carousel_splits,
+            "summary": self._summary_settings.carousel_splits,
+            "bento": self._bento_settings.carousel_splits,
+        }.get(self._mode, 1)
+        sp_row = QHBoxLayout()
+        sp_lbl = QLabel(tr("export_carousel_splits"))
+        sp_lbl.setStyleSheet("color: #a3a3a3;")
+        self._split_spin = QSpinBox()
+        self._split_spin.setRange(1, 10)
+        self._split_spin.setValue(max(1, min(10, int(init_splits))))
+        self._split_spin.valueChanged.connect(lambda _: self._update_dim_summary())
+        sp_row.addWidget(sp_lbl)
+        sp_row.addStretch()
+        sp_row.addWidget(self._split_spin)
+        root.addLayout(sp_row)
 
         self._progress = QProgressBar()
         self._progress.setRange(0, 0)
@@ -357,11 +384,13 @@ class ExportDialog(QDialog):
 
     def _start_export(self) -> None:
         ext = "png" if self._format == "png" else "jpg"
-        if self._mode == "single" and self._single_image is not None:
-            stem = Path(self._single_image.name).stem
-            default_name = f"{stem}-edited.{ext}"
-        elif self._mode == "mosaic":
+        if self._mode == "mosaic":
             default_name = f"astroslice-mosaic-{len(self._mosaic_items)}objects.{ext}"
+        elif self._mode == "summary":
+            default_name = f"astroslice-summary-{self._summary_settings.slot_count}.{ext}"
+        elif self._mode == "bento":
+            n_tiles = active_bento_slot_count(self._bento_settings)
+            default_name = f"astroslice-bento-{n_tiles}tiles.{ext}"
         else:
             default_name = f"astroslice-collage-{self._grid_settings.strip_count}strips.{ext}"
 
@@ -398,8 +427,10 @@ class ExportDialog(QDialog):
             strips=self._strips,
             mosaic_settings=self._mosaic_settings,
             mosaic_items=self._mosaic_items,
-            single_image=self._single_image,
-            crop=self._crop,
+            summary_settings=self._summary_settings,
+            summary_slots=self._summary_slots,
+            bento_settings=self._bento_settings,
+            bento_slots=self._bento_slots,
             watermark_layer=wm_layer,
             fmt=self._format,
             jpeg_quality=round(self._quality_slider.value()),

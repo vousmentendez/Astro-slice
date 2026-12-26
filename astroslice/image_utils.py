@@ -9,7 +9,22 @@ from PySide6.QtGui import QImage, QPixmap
 
 from .models import LoadedImage
 
-SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+
+
+def _normalize_pil_to_rgba(img: Image.Image) -> Image.Image:
+    """Safely converts 8-bit, 16-bit (I;16), float, or palette images (including TIFF) to RGBA."""
+    if img.mode.startswith("I;16"):
+        # Downscale 16-bit grayscale astrophotography TIFF cleanly to 8-bit without clipping
+        img = img.point(lambda v: v * (1.0 / 256.0), mode="L")
+    elif img.mode in ("I", "F"):
+        # Normalize 32-bit integer/float TIFF to 0..255
+        lo, hi = img.getextrema()
+        span = max(1e-6, float(hi) - float(lo))
+        scale = 255.0 / span
+        offset = -float(lo) * scale
+        img = img.point(lambda v: v * scale + offset, mode="L")
+    return img.convert("RGBA")
 
 
 def is_supported_image(path: str) -> bool:
@@ -42,10 +57,10 @@ def qimage_to_pil(qimg: QImage) -> Image.Image:
 
 
 def load_original_pil(file_path: str) -> Image.Image:
-    """Opens an original full-resolution image with EXIF orientation applied."""
+    """Opens an original full-resolution image (JPG, PNG, TIFF) with EXIF orientation applied."""
     with Image.open(file_path) as img:
         img = ImageOps.exif_transpose(img)
-        return img.convert("RGBA")
+        return _normalize_pil_to_rgba(img)
 
 
 def load_image_with_preview(
@@ -57,16 +72,17 @@ def load_image_with_preview(
     """
     if not is_supported_image(file_path):
         raise ValueError(
-            f"Định dạng không hỗ trợ: {Path(file_path).name}. Chỉ hỗ trợ JPG, JPEG, PNG."
+            f"Unsupported image format: {Path(file_path).name}. Supported: JPG, JPEG, PNG, TIF, TIFF."
         )
 
     with Image.open(file_path) as img:
         img = ImageOps.exif_transpose(img)
-        nat_w, nat_h = img.size
+        rgba = _normalize_pil_to_rgba(img)
+        nat_w, nat_h = rgba.size
 
-        preview = img
+        preview = rgba
         if max(nat_w, nat_h) > max_preview_edge:
-            preview = img.copy()
+            preview = rgba.copy()
             preview.thumbnail(
                 (max_preview_edge, max_preview_edge), Image.Resampling.LANCZOS
             )

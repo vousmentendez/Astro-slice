@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from PIL import Image
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -25,16 +25,19 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
-from ..geometry import clamp, compute_centered_crop_for_aspect, get_mosaic_logical_dimensions
+from ..bento_renderer import active_bento_slot_count, create_default_bento_slots
+from ..geometry import clamp, get_mosaic_logical_dimensions
 from ..i18n import SUPPORTED_LANGUAGES, get_language, get_language_badge, set_language, tr
 from ..image_utils import load_image_with_preview, load_logo_pixmap, load_original_pil
 from ..models import (
-    CropRect,
+    BentoSettings,
+    BentoSlot,
     GridSettings,
-    LoadedImage,
     MosaicItem,
     MosaicSettings,
     StripItem,
+    SummarySettings,
+    SummarySlot,
     WatermarkConfig,
     WatermarkPreset,
 )
@@ -52,14 +55,16 @@ from ..storage import (
     save_app_config,
     save_mosaic_session,
 )
+from ..summary_renderer import create_default_summary_slots
 from ..updater import UpdateCheckerThread
-from .crop_canvas import CropCanvasView
+from .bento_canvas import BentoCanvasView
 from .export_dialog import ExportDialog
 from .lasso_dialog import LassoMaskDialog
 from .left_sidebar import LeftSidebar
 from .mosaic_canvas import MosaicCanvasView
 from .right_sidebar import RightSidebar
 from .strip_canvas import StripCanvasView
+from .summary_canvas import SummaryCanvasView
 
 MAX_STRIPS = 15
 
@@ -84,7 +89,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_png)))
 
         # Core Application State
-        self._mode: str = "grid"  # 'grid' | 'mosaic' | 'single'
+        self._mode: str = "grid"  # 'grid' | 'mosaic' | 'summary' | 'bento'
         self._grid_settings = GridSettings()
         self._strips: List[StripItem] = [
             StripItem(strip_id=f"strip-{i + 1}") for i in range(MAX_STRIPS)
@@ -104,6 +109,23 @@ class MainWindow(QMainWindow):
         )
         self._lasso_intro_shown: bool = False
 
+        # Debounce timers so Mosaic sliders & Catalog Name typing run at silky 60fps
+        self._pending_cutout_idx: Optional[int] = None
+        self._mosaic_relayout_timer = QTimer(self)
+        self._mosaic_relayout_timer.setSingleShot(True)
+        self._mosaic_relayout_timer.setInterval(130)
+        self._mosaic_relayout_timer.timeout.connect(self._run_debounced_mosaic_relayout)
+
+        self._mosaic_cutout_timer = QTimer(self)
+        self._mosaic_cutout_timer.setSingleShot(True)
+        self._mosaic_cutout_timer.setInterval(65)
+        self._mosaic_cutout_timer.timeout.connect(self._run_debounced_mosaic_cutout)
+
+        self._mosaic_redraw_timer = QTimer(self)
+        self._mosaic_redraw_timer.setSingleShot(True)
+        self._mosaic_redraw_timer.setInterval(45)
+        self._mosaic_redraw_timer.timeout.connect(self._redraw_mosaic_canvas_only)
+
         # Hydrate preview pixmaps & cutouts for restored session items
         for it in self._mosaic_items:
             try:
@@ -115,12 +137,15 @@ class MainWindow(QMainWindow):
         if self._mosaic_items and not self._is_mosaic_expanded:
             self._recompute_expansion_proposal()
 
-        # Single Image & Crop State
-        self._single_image: Optional[LoadedImage] = None
-        self._single_pixmap: Optional[QPixmap] = None
-        self._crop_aspect: str = "free"
-        self._crop_rect = CropRect()
-        self._single_preview_mode: bool = False
+        # Year-End Summary (01..12) State
+        self._summary_settings = SummarySettings()
+        self._summary_slots: List[SummarySlot] = create_default_summary_slots(12)
+        self._selected_summary_idx: Optional[int] = 0
+
+        # Classic / Bento Grid State
+        self._bento_settings = BentoSettings()
+        self._bento_slots: List[BentoSlot] = create_default_bento_slots()
+        self._selected_bento_idx: Optional[int] = 0
         self._last_zoom_pct: int = 100
 
         # Update info
@@ -191,7 +216,7 @@ class MainWindow(QMainWindow):
 
         tb.addStretch()
 
-        # Center Mode Switcher: Diagonal Grid | Nebula Mosaic | Single / Crop
+        # Center Mode Switcher: Diagonal Grid | Nebula Mosaic | Year Summary | Bento / Grid
         mode_wrap = QFrame()
         mode_wrap.setObjectName("ModeWrap")
         mw_lay = QHBoxLayout(mode_wrap)
@@ -203,18 +228,22 @@ class MainWindow(QMainWindow):
         self._btn_mode_grid.setChecked(True)
         self._btn_mode_mosaic = QPushButton()
         self._btn_mode_mosaic.setCheckable(True)
-        self._btn_mode_single = QPushButton()
-        self._btn_mode_single.setCheckable(True)
+        self._btn_mode_summary = QPushButton()
+        self._btn_mode_summary.setCheckable(True)
+        self._btn_mode_bento = QPushButton()
+        self._btn_mode_bento.setCheckable(True)
 
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
         self._mode_group.addButton(self._btn_mode_grid, 0)
         self._mode_group.addButton(self._btn_mode_mosaic, 1)
-        self._mode_group.addButton(self._btn_mode_single, 2)
+        self._mode_group.addButton(self._btn_mode_summary, 2)
+        self._mode_group.addButton(self._btn_mode_bento, 3)
 
         mw_lay.addWidget(self._btn_mode_grid)
         mw_lay.addWidget(self._btn_mode_mosaic)
-        mw_lay.addWidget(self._btn_mode_single)
+        mw_lay.addWidget(self._btn_mode_summary)
+        mw_lay.addWidget(self._btn_mode_bento)
         tb.addWidget(mode_wrap)
 
         tb.addStretch()
@@ -298,10 +327,12 @@ class MainWindow(QMainWindow):
         self._canvas_stack = QStackedWidget()
         self._strip_canvas = StripCanvasView()
         self._mosaic_canvas = MosaicCanvasView()
-        self._crop_canvas = CropCanvasView()
+        self._summary_canvas = SummaryCanvasView()
+        self._bento_canvas = BentoCanvasView()
         self._canvas_stack.addWidget(self._strip_canvas)
         self._canvas_stack.addWidget(self._mosaic_canvas)
-        self._canvas_stack.addWidget(self._crop_canvas)
+        self._canvas_stack.addWidget(self._summary_canvas)
+        self._canvas_stack.addWidget(self._bento_canvas)
         center_col.addWidget(self._canvas_stack, 1)
 
         # Bottom Context Bar
@@ -377,32 +408,65 @@ class MainWindow(QMainWindow):
         mh_lay.addStretch()
         self._bottom_stack.addWidget(mosaic_hud)
 
-        # Bottom page 2: Single Crop / Preview Switch
-        single_hud = QWidget()
-        sh_lay = QHBoxLayout(single_hud)
-        sh_lay.setContentsMargins(0, 0, 0, 0)
-        sh_lay.setSpacing(8)
-        sh_lay.addStretch()
+        # Bottom page 2: Summary (01..12) Quick Actions
+        sum_hud = QWidget()
+        su_lay = QHBoxLayout(sum_hud)
+        su_lay.setContentsMargins(0, 0, 0, 0)
+        su_lay.setSpacing(6)
+        su_lay.addStretch()
 
-        self._btn_crop_edit = QPushButton()
-        self._btn_crop_edit.setCheckable(True)
-        self._btn_crop_edit.setChecked(True)
-        self._btn_crop_preview = QPushButton()
-        self._btn_crop_preview.setCheckable(True)
+        self._hud_sum_lbl = QLabel()
+        self._hud_sum_lbl.setProperty("role", "mono")
+        self._hud_sum_lbl.setStyleSheet(
+            "background-color: #242424; padding: 3px 8px; border-radius: 5px; color: #e5e5e5;"
+        )
+        self._hud_sum_add_btn = QPushButton()
+        self._hud_sum_left_btn = QPushButton()
+        self._hud_sum_right_btn = QPushButton()
+        self._hud_sum_flip_btn = QPushButton()
+        self._hud_sum_reset_btn = QPushButton()
+        self._hud_sum_clear_btn = QPushButton()
+        self._hud_sum_clear_btn.setProperty("role", "danger")
 
-        self._single_view_group = QButtonGroup(self)
-        self._single_view_group.setExclusive(True)
-        self._single_view_group.addButton(self._btn_crop_edit, 0)
-        self._single_view_group.addButton(self._btn_crop_preview, 1)
+        su_lay.addWidget(self._hud_sum_lbl)
+        su_lay.addWidget(self._hud_sum_add_btn)
+        su_lay.addWidget(self._hud_sum_left_btn)
+        su_lay.addWidget(self._hud_sum_right_btn)
+        su_lay.addWidget(self._hud_sum_flip_btn)
+        su_lay.addWidget(self._hud_sum_reset_btn)
+        su_lay.addWidget(self._hud_sum_clear_btn)
+        su_lay.addStretch()
+        self._bottom_stack.addWidget(sum_hud)
 
-        self._hud_crop_dims = QLabel("")
-        self._hud_crop_dims.setProperty("role", "mono")
+        # Bottom page 3: Bento / Classic Grid Quick Actions
+        bento_hud = QWidget()
+        bh_lay = QHBoxLayout(bento_hud)
+        bh_lay.setContentsMargins(0, 0, 0, 0)
+        bh_lay.setSpacing(6)
+        bh_lay.addStretch()
 
-        sh_lay.addWidget(self._btn_crop_edit)
-        sh_lay.addWidget(self._btn_crop_preview)
-        sh_lay.addWidget(self._hud_crop_dims)
-        sh_lay.addStretch()
-        self._bottom_stack.addWidget(single_hud)
+        self._hud_bento_lbl = QLabel()
+        self._hud_bento_lbl.setProperty("role", "mono")
+        self._hud_bento_lbl.setStyleSheet(
+            "background-color: #242424; padding: 3px 8px; border-radius: 5px; color: #e5e5e5;"
+        )
+        self._hud_bento_add_btn = QPushButton()
+        self._hud_bento_left_btn = QPushButton()
+        self._hud_bento_right_btn = QPushButton()
+        self._hud_bento_shuffle_btn = QPushButton()
+        self._hud_bento_reset_btn = QPushButton()
+        self._hud_bento_clear_btn = QPushButton()
+        self._hud_bento_clear_btn.setProperty("role", "danger")
+
+        bh_lay.addWidget(self._hud_bento_lbl)
+        bh_lay.addWidget(self._hud_bento_add_btn)
+        bh_lay.addWidget(self._hud_bento_left_btn)
+        bh_lay.addWidget(self._hud_bento_right_btn)
+        bh_lay.addWidget(self._hud_bento_shuffle_btn)
+        bh_lay.addWidget(self._hud_bento_reset_btn)
+        bh_lay.addWidget(self._hud_bento_clear_btn)
+        bh_lay.addStretch()
+        self._bottom_stack.addWidget(bento_hud)
 
         center_col.addWidget(self._bottom_bar)
         body.addLayout(center_col, 1)
@@ -439,12 +503,19 @@ class MainWindow(QMainWindow):
         self._mosaic_canvas.watermark_moved.connect(self._on_watermark_dragged)
         self._mosaic_canvas.zoom_scale_changed.connect(self._on_zoom_scale_updated)
 
-        # CropCanvas
-        self._crop_canvas.file_dropped.connect(self._load_single_image_path)
-        self._crop_canvas.empty_clicked.connect(self._pick_single_image)
-        self._crop_canvas.crop_changed.connect(self._on_crop_changed)
-        self._crop_canvas.watermark_moved.connect(self._on_watermark_dragged)
-        self._crop_canvas.zoom_scale_changed.connect(self._on_zoom_scale_updated)
+        # SummaryCanvas
+        self._summary_canvas.slot_selected.connect(self._on_summary_slot_selected)
+        self._summary_canvas.slot_transformed.connect(self._on_canvas_summary_transform)
+        self._summary_canvas.files_dropped_on_slot.connect(self._on_files_dropped_on_summary)
+        self._summary_canvas.watermark_moved.connect(self._on_watermark_dragged)
+        self._summary_canvas.zoom_scale_changed.connect(self._on_zoom_scale_updated)
+
+        # BentoCanvas
+        self._bento_canvas.slot_selected.connect(self._on_bento_slot_selected)
+        self._bento_canvas.slot_transformed.connect(self._on_canvas_bento_transform)
+        self._bento_canvas.files_dropped_on_slot.connect(self._on_files_dropped_on_bento)
+        self._bento_canvas.watermark_moved.connect(self._on_watermark_dragged)
+        self._bento_canvas.zoom_scale_changed.connect(self._on_zoom_scale_updated)
 
         # LeftSidebar
         self._left_sidebar.grid_settings_changed.connect(self._on_grid_settings_changed)
@@ -461,17 +532,31 @@ class MainWindow(QMainWindow):
         self._left_sidebar.mosaic_add_requested.connect(self._pick_mosaic_files)
         self._left_sidebar.mosaic_item_selected.connect(self._on_mosaic_selected)
         self._left_sidebar.mosaic_item_lasso_requested.connect(self._open_lasso_dialog)
+        self._left_sidebar.mosaic_item_hero_requested.connect(self._set_mosaic_hero)
         self._left_sidebar.mosaic_item_removed.connect(self._remove_mosaic_item)
 
-        self._left_sidebar.single_upload_requested.connect(self._pick_single_image)
-        self._left_sidebar.crop_aspect_changed.connect(self._on_crop_aspect_changed)
-        self._left_sidebar.crop_reset_requested.connect(self._on_crop_reset)
+        self._left_sidebar.summary_settings_changed.connect(self._on_summary_settings_changed)
+        self._left_sidebar.summary_slot_selected.connect(self._on_summary_slot_selected)
+        self._left_sidebar.summary_slot_upload_requested.connect(self._pick_image_for_summary_slot)
+        self._left_sidebar.summary_batch_upload_requested.connect(self._pick_batch_summary_images)
+        self._left_sidebar.summary_slot_flipped.connect(self._flip_summary_slot)
+        self._left_sidebar.summary_slots_swapped.connect(self._swap_summary_slots)
+        self._left_sidebar.summary_slot_cleared.connect(self._clear_summary_slot)
+
+        self._left_sidebar.bento_settings_changed.connect(self._on_bento_settings_changed)
+        self._left_sidebar.bento_shuffle_requested.connect(self._shuffle_bento_layout)
+        self._left_sidebar.bento_slot_selected.connect(self._on_bento_slot_selected)
+        self._left_sidebar.bento_slot_upload_requested.connect(self._pick_image_for_bento_slot)
+        self._left_sidebar.bento_batch_upload_requested.connect(self._pick_batch_bento_images)
+        self._left_sidebar.bento_slots_swapped.connect(self._swap_bento_slots)
+        self._left_sidebar.bento_slot_cleared.connect(self._clear_bento_slot)
 
         # RightSidebar & WatermarkPanel
         self._right_sidebar.strip_transform_edited.connect(self._on_sidebar_strip_transform)
         self._right_sidebar.strip_reset_requested.connect(self._reset_strip)
         self._right_sidebar.mosaic_item_edited.connect(self._on_sidebar_mosaic_edit)
         self._right_sidebar.mosaic_lasso_requested.connect(self._open_lasso_dialog)
+        self._right_sidebar.mosaic_hero_requested.connect(self._set_mosaic_hero)
         self._right_sidebar.mosaic_layer_moved.connect(self._move_mosaic_layer)
 
         wm = self._right_sidebar.watermark_panel
@@ -515,7 +600,49 @@ class MainWindow(QMainWindow):
             else None
         )
 
-        self._single_view_group.idClicked.connect(self._on_single_view_toggled)
+        self._hud_sum_add_btn.clicked.connect(
+            lambda: self._pick_image_for_summary_slot(self._selected_summary_idx or 0)
+        )
+        self._hud_sum_left_btn.clicked.connect(
+            lambda: self._swap_summary_slots(
+                self._selected_summary_idx or 0, (self._selected_summary_idx or 0) - 1
+            )
+        )
+        self._hud_sum_right_btn.clicked.connect(
+            lambda: self._swap_summary_slots(
+                self._selected_summary_idx or 0, (self._selected_summary_idx or 0) + 1
+            )
+        )
+        self._hud_sum_flip_btn.clicked.connect(
+            lambda: self._flip_summary_slot(self._selected_summary_idx or 0)
+        )
+        self._hud_sum_reset_btn.clicked.connect(
+            lambda: self._reset_summary_slot(self._selected_summary_idx or 0)
+        )
+        self._hud_sum_clear_btn.clicked.connect(
+            lambda: self._clear_summary_slot(self._selected_summary_idx or 0)
+        )
+
+        self._hud_bento_add_btn.clicked.connect(
+            lambda: self._pick_image_for_bento_slot(self._selected_bento_idx or 0)
+        )
+        self._hud_bento_left_btn.clicked.connect(
+            lambda: self._swap_bento_slots(
+                self._selected_bento_idx or 0, (self._selected_bento_idx or 0) - 1
+            )
+        )
+        self._hud_bento_right_btn.clicked.connect(
+            lambda: self._swap_bento_slots(
+                self._selected_bento_idx or 0, (self._selected_bento_idx or 0) + 1
+            )
+        )
+        self._hud_bento_shuffle_btn.clicked.connect(self._shuffle_bento_layout)
+        self._hud_bento_reset_btn.clicked.connect(
+            lambda: self._reset_bento_slot(self._selected_bento_idx or 0)
+        )
+        self._hud_bento_clear_btn.clicked.connect(
+            lambda: self._clear_bento_slot(self._selected_bento_idx or 0)
+        )
 
     # --- Localization ---
     def _switch_language(self, lang_code: str) -> None:
@@ -532,7 +659,8 @@ class MainWindow(QMainWindow):
         self._toggle_right_btn.setToolTip(tr("toggle_right_tip"))
         self._btn_mode_grid.setText(tr("mode_grid"))
         self._btn_mode_mosaic.setText(tr("mode_mosaic"))
-        self._btn_mode_single.setText(tr("mode_single"))
+        self._btn_mode_summary.setText(tr("mode_summary"))
+        self._btn_mode_bento.setText(tr("mode_bento"))
         self._zoom_in_btn.setToolTip(tr("zoom_in_tip"))
         self._zoom_out_btn.setToolTip(tr("zoom_out_tip"))
         self._zoom_fit_btn.setToolTip(tr("zoom_fit_tip"))
@@ -558,8 +686,17 @@ class MainWindow(QMainWindow):
         self._hud_mosaic_expand_btn.setText(tr("mosaic_apply_expand"))
         self._hud_mosaic_del_btn.setText(tr("hud_mosaic_remove"))
 
-        self._btn_crop_edit.setText(tr("hud_crop_edit"))
-        self._btn_crop_preview.setText(tr("hud_crop_preview"))
+        self._hud_sum_left_btn.setText(tr("hud_move_left"))
+        self._hud_sum_right_btn.setText(tr("hud_move_right"))
+        self._hud_sum_flip_btn.setText(tr("summary_flip_side"))
+        self._hud_sum_reset_btn.setText(tr("reset_btn"))
+        self._hud_sum_clear_btn.setText(tr("hud_clear_img"))
+
+        self._hud_bento_left_btn.setText(tr("hud_move_left"))
+        self._hud_bento_right_btn.setText(tr("hud_move_right"))
+        self._hud_bento_shuffle_btn.setText(tr("bento_shuffle"))
+        self._hud_bento_reset_btn.setText(tr("reset_btn"))
+        self._hud_bento_clear_btn.setText(tr("hud_clear_img"))
 
         self._left_sidebar.retranslate_ui()
         self._right_sidebar.retranslate_ui()
@@ -612,7 +749,7 @@ class MainWindow(QMainWindow):
 
     # --- State Synchronization ---
     def _sync_all_views(self) -> None:
-        mode_idx = {"grid": 0, "mosaic": 1, "single": 2}.get(self._mode, 0)
+        mode_idx = {"grid": 0, "mosaic": 1, "summary": 2, "bento": 3}.get(self._mode, 0)
         self._canvas_stack.setCurrentIndex(mode_idx)
         self._bottom_stack.setCurrentIndex(mode_idx)
         self._left_sidebar.set_mode(self._mode)
@@ -624,31 +761,55 @@ class MainWindow(QMainWindow):
         ):
             self._selected_strip_idx = self._grid_settings.strip_count - 1
 
+        if (
+            self._selected_summary_idx is not None
+            and self._selected_summary_idx >= self._summary_settings.slot_count
+        ):
+            self._selected_summary_idx = self._summary_settings.slot_count - 1
+
+        bento_n = active_bento_slot_count(self._bento_settings)
+        if self._selected_bento_idx is not None and self._selected_bento_idx >= bento_n:
+            self._selected_bento_idx = bento_n - 1
+
         if self._selected_mosaic_idx is not None and self._selected_mosaic_idx >= len(
             self._mosaic_items
         ):
             self._selected_mosaic_idx = len(self._mosaic_items) - 1 if self._mosaic_items else None
 
-        self._left_sidebar.set_grid_state(
-            self._grid_settings, self._strips, self._pixmaps, self._selected_strip_idx
-        )
-        self._left_sidebar.set_mosaic_state(
-            self._mosaic_settings,
-            self._mosaic_items,
-            self._pixmaps,
-            self._selected_mosaic_idx,
-            core_util=self._expansion_proposal.core_utilization
-            if self._expansion_proposal
-            else None,
-            expanded_util=self._expansion_proposal.expanded_utilization
-            if self._expansion_proposal
-            else None,
-            has_proposal=self._expansion_proposal is not None and len(self._mosaic_items) > 0,
-            is_expanded=self._is_mosaic_expanded,
-        )
-        self._left_sidebar.set_single_state(
-            self._single_image, self._crop_rect, self._crop_aspect
-        )
+        # Only sync the ACTIVE mode's left sidebar (avoids rebuilding 3 inactive QListWidgets!)
+        if self._mode == "grid":
+            self._left_sidebar.set_grid_state(
+                self._grid_settings, self._strips, self._pixmaps, self._selected_strip_idx
+            )
+        elif self._mode == "mosaic":
+            self._left_sidebar.set_mosaic_state(
+                self._mosaic_settings,
+                self._mosaic_items,
+                self._pixmaps,
+                self._selected_mosaic_idx,
+                core_util=self._expansion_proposal.core_utilization
+                if self._expansion_proposal
+                else None,
+                expanded_util=self._expansion_proposal.expanded_utilization
+                if self._expansion_proposal
+                else None,
+                has_proposal=self._expansion_proposal is not None and len(self._mosaic_items) > 0,
+                is_expanded=self._is_mosaic_expanded,
+            )
+        elif self._mode == "summary":
+            self._left_sidebar.set_summary_state(
+                self._summary_settings,
+                self._summary_slots,
+                self._pixmaps,
+                self._selected_summary_idx,
+            )
+        else:
+            self._left_sidebar.set_bento_state(
+                self._bento_settings,
+                self._bento_slots,
+                self._pixmaps,
+                self._selected_bento_idx,
+            )
 
         active_strip = (
             self._strips[self._selected_strip_idx]
@@ -662,10 +823,32 @@ class MainWindow(QMainWindow):
             and 0 <= self._selected_mosaic_idx < len(self._mosaic_items)
             else None
         )
+        active_summary = (
+            self._summary_slots[self._selected_summary_idx]
+            if self._selected_summary_idx is not None
+            and 0 <= self._selected_summary_idx < self._summary_settings.slot_count
+            else None
+        )
+        active_bento = (
+            self._bento_slots[self._selected_bento_idx]
+            if self._selected_bento_idx is not None
+            and 0 <= self._selected_bento_idx < bento_n
+            else None
+        )
 
-        self._right_sidebar.set_selected_strip(self._selected_strip_idx, active_strip)
+        if self._mode == "summary":
+            self._right_sidebar.set_selected_strip(self._selected_summary_idx, active_summary)  # type: ignore[arg-type]
+        elif self._mode == "bento":
+            self._right_sidebar.set_selected_strip(self._selected_bento_idx, active_bento)  # type: ignore[arg-type]
+        else:
+            self._right_sidebar.set_selected_strip(self._selected_strip_idx, active_strip)
+        active_hero_idx = self._resolve_mosaic_hero_index()
+        is_sel_hero = (
+            self._selected_mosaic_idx is not None
+            and self._selected_mosaic_idx == active_hero_idx
+        )
         self._right_sidebar.set_selected_mosaic(
-            self._selected_mosaic_idx, active_mosaic, len(self._mosaic_items)
+            self._selected_mosaic_idx, active_mosaic, len(self._mosaic_items), is_sel_hero
         )
         self._right_sidebar.set_watermark_state(self._watermark, self._presets)
 
@@ -679,35 +862,27 @@ class MainWindow(QMainWindow):
                 self._logo_pixmap,
             )
         elif self._mode == "mosaic":
-            show_red = (
-                self._mosaic_settings.preview_expand
-                and not self._is_mosaic_expanded
-                and self._expansion_proposal is not None
-            )
-            self._mosaic_canvas.set_state(
-                self._mosaic_settings,
-                self._mosaic_items,
-                self._mosaic_cutouts,
-                self._selected_mosaic_idx,
+            self._redraw_mosaic_canvas_only()
+        elif self._mode == "summary":
+            self._summary_canvas.set_state(
+                self._summary_settings,
+                self._summary_slots,
+                self._pixmaps,
+                self._selected_summary_idx,
                 self._watermark,
                 self._logo_pixmap,
-                expansion_overlay=self._expansion_proposal.overlay_qimage
-                if self._expansion_proposal
-                else None,
-                show_expansion_overlay=show_red,
             )
         else:
-            self._crop_canvas.set_state(
-                self._single_image,
-                self._single_pixmap,
-                self._crop_rect,
-                self._crop_aspect,
-                self._single_preview_mode,
+            self._bento_canvas.set_state(
+                self._bento_settings,
+                self._bento_slots,
+                self._pixmaps,
+                self._selected_bento_idx,
                 self._watermark,
                 self._logo_pixmap,
             )
 
-        self._sync_bottom_hud(active_strip, active_mosaic)
+        self._sync_bottom_hud(active_strip, active_mosaic, active_summary, active_bento)
 
         if self._mode == "grid":
             can_export = any(
@@ -715,12 +890,21 @@ class MainWindow(QMainWindow):
             )
         elif self._mode == "mosaic":
             can_export = len(self._mosaic_items) > 0
+        elif self._mode == "summary":
+            can_export = any(
+                s.image is not None
+                for s in self._summary_slots[: self._summary_settings.slot_count]
+            )
         else:
-            can_export = self._single_image is not None
+            can_export = any(s.image is not None for s in self._bento_slots[:bento_n])
         self._export_btn.setEnabled(can_export)
 
     def _sync_bottom_hud(
-        self, active_strip: Optional[StripItem], active_mosaic: Optional[MosaicItem]
+        self,
+        active_strip: Optional[StripItem],
+        active_mosaic: Optional[MosaicItem],
+        active_summary: Optional[SummarySlot] = None,
+        active_bento: Optional[BentoSlot] = None,
     ) -> None:
         # Grid HUD
         idx = self._selected_strip_idx
@@ -757,20 +941,43 @@ class MainWindow(QMainWindow):
             and len(self._mosaic_items) > 0
         )
 
-        # Single HUD
-        if self._single_image is not None:
-            cw = round(self._crop_rect.width * self._single_image.natural_width)
-            ch = round(self._crop_rect.height * self._single_image.natural_height)
-            self._hud_crop_dims.setText(f"  {cw} × {ch} px")
-            self._btn_crop_edit.setEnabled(True)
-            self._btn_crop_preview.setEnabled(True)
-        else:
-            self._hud_crop_dims.setText("")
-            self._btn_crop_edit.setEnabled(False)
-            self._btn_crop_preview.setEnabled(False)
+        # Summary HUD
+        s_idx = self._selected_summary_idx
+        has_sum = s_idx is not None and 0 <= s_idx < self._summary_settings.slot_count
+        self._hud_sum_lbl.setText(
+            f"#{self._summary_slots[s_idx].number_text}" if has_sum else tr("hud_no_strip")
+        )
+        self._hud_sum_add_btn.setEnabled(has_sum)
+        self._hud_sum_add_btn.setText(
+            tr("hud_change_img") if active_summary and active_summary.image else tr("hud_choose_img")
+        )
+        self._hud_sum_left_btn.setEnabled(has_sum and s_idx > 0)
+        self._hud_sum_right_btn.setEnabled(has_sum and s_idx < self._summary_settings.slot_count - 1)
+        self._hud_sum_flip_btn.setEnabled(has_sum)
+        has_sum_img = bool(active_summary and active_summary.image)
+        self._hud_sum_reset_btn.setEnabled(has_sum_img)
+        self._hud_sum_clear_btn.setEnabled(has_sum_img)
+
+        # Bento HUD
+        b_n = active_bento_slot_count(self._bento_settings)
+        b_idx = self._selected_bento_idx
+        has_b = b_idx is not None and 0 <= b_idx < b_n
+        self._hud_bento_lbl.setText(
+            tr("hud_bento_slot", num=b_idx + 1) if has_b else tr("hud_bento_none")
+        )
+        self._hud_bento_add_btn.setEnabled(has_b)
+        self._hud_bento_add_btn.setText(
+            tr("hud_change_img") if active_bento and active_bento.image else tr("hud_choose_img")
+        )
+        self._hud_bento_left_btn.setEnabled(has_b and b_idx > 0)
+        self._hud_bento_right_btn.setEnabled(has_b and b_idx < b_n - 1)
+        self._hud_bento_shuffle_btn.setVisible(self._bento_settings.style == "bento")
+        has_b_img = bool(active_bento and active_bento.image)
+        self._hud_bento_reset_btn.setEnabled(has_b_img)
+        self._hud_bento_clear_btn.setEnabled(has_b_img)
 
     def set_initial_mode(self, mode: str) -> None:
-        idx = {"grid": 0, "mosaic": 1, "single": 2}.get(mode, 0)
+        idx = {"grid": 0, "mosaic": 1, "summary": 2, "bento": 3}.get(mode, 0)
         self._mode_group.blockSignals(True)
         btn = self._mode_group.button(idx)
         if btn is not None:
@@ -780,7 +987,7 @@ class MainWindow(QMainWindow):
 
     # --- Mode & Zoom Handlers ---
     def _on_mode_switched(self, idx: int) -> None:
-        self._mode = ("grid", "mosaic", "single")[idx]
+        self._mode = ("grid", "mosaic", "summary", "bento")[idx]
         self._sync_all_views()
         self._on_zoom_fit()
 
@@ -789,7 +996,9 @@ class MainWindow(QMainWindow):
             return self._strip_canvas
         if self._mode == "mosaic":
             return self._mosaic_canvas
-        return self._crop_canvas
+        if self._mode == "summary":
+            return self._summary_canvas
+        return self._bento_canvas
 
     def _on_zoom_in(self) -> None:
         self._active_canvas().zoom_in()
@@ -834,6 +1043,38 @@ class MainWindow(QMainWindow):
     def _on_sidebar_strip_transform(
         self, idx: int, ox: float, oy: float, scale: float, rotation: float
     ) -> None:
+        if self._mode == "summary":
+            if 0 <= idx < len(self._summary_slots):
+                s = self._summary_slots[idx]
+                s.offset_x = ox
+                s.offset_y = oy
+                s.scale = scale
+                s.rotation = rotation
+                self._summary_canvas.set_state(
+                    self._summary_settings,
+                    self._summary_slots,
+                    self._pixmaps,
+                    self._selected_summary_idx,
+                    self._watermark,
+                    self._logo_pixmap,
+                )
+            return
+        if self._mode == "bento":
+            if 0 <= idx < len(self._bento_slots):
+                s = self._bento_slots[idx]
+                s.offset_x = ox
+                s.offset_y = oy
+                s.scale = scale
+                s.rotation = rotation
+                self._bento_canvas.set_state(
+                    self._bento_settings,
+                    self._bento_slots,
+                    self._pixmaps,
+                    self._selected_bento_idx,
+                    self._watermark,
+                    self._logo_pixmap,
+                )
+            return
         if 0 <= idx < len(self._strips):
             s = self._strips[idx]
             s.offset_x = ox
@@ -909,6 +1150,12 @@ class MainWindow(QMainWindow):
         self._sync_all_views()
 
     def _reset_strip(self, idx: int) -> None:
+        if self._mode == "summary":
+            self._reset_summary_slot(idx)
+            return
+        if self._mode == "bento":
+            self._reset_bento_slot(idx)
+            return
         if 0 <= idx < len(self._strips):
             self._strips[idx].reset_transform()
             self._sync_all_views()
@@ -1050,6 +1297,56 @@ class MainWindow(QMainWindow):
         save_mosaic_session(self._mosaic_settings, self._mosaic_items)
         self._sync_all_views()
 
+    def _resolve_mosaic_hero_index(self) -> int:
+        if not self._mosaic_items:
+            return 0
+        hid = self._mosaic_settings.hero_item_id
+        for i, it in enumerate(self._mosaic_items):
+            if it.item_id == hid:
+                return i
+        return 0
+
+    def _set_mosaic_hero(self, idx: int) -> None:
+        if not (0 <= idx < len(self._mosaic_items)):
+            return
+        self._mosaic_settings.hero_item_id = self._mosaic_items[idx].item_id
+        self._mosaic_settings.layout_style = "hero"
+        self._selected_mosaic_idx = idx
+        self._run_mosaic_auto_layout(preserve_sizes=False)
+        self._sync_all_views()
+
+    def _redraw_mosaic_canvas_only(self) -> None:
+        show_red = (
+            self._mosaic_settings.preview_expand
+            and not self._is_mosaic_expanded
+            and self._expansion_proposal is not None
+        )
+        self._mosaic_canvas.set_state(
+            self._mosaic_settings,
+            self._mosaic_items,
+            self._mosaic_cutouts,
+            self._selected_mosaic_idx,
+            self._watermark,
+            self._logo_pixmap,
+            expansion_overlay=self._expansion_proposal.overlay_qimage
+            if self._expansion_proposal
+            else None,
+            show_expansion_overlay=show_red,
+            pixmaps=self._pixmaps,
+        )
+
+    def _run_debounced_mosaic_relayout(self) -> None:
+        if self._mosaic_items:
+            self._run_mosaic_auto_layout(preserve_sizes=False)
+        self._sync_all_views()
+
+    def _run_debounced_mosaic_cutout(self) -> None:
+        idx = self._pending_cutout_idx
+        self._pending_cutout_idx = None
+        if idx is not None and 0 <= idx < len(self._mosaic_items):
+            self._rebuild_mosaic_cutout(self._mosaic_items[idx])
+            self._redraw_mosaic_canvas_only()
+
     def _run_mosaic_auto_layout(self, preserve_sizes: bool = False) -> None:
         if not self._mosaic_items:
             self._expansion_proposal = None
@@ -1064,7 +1361,7 @@ class MainWindow(QMainWindow):
             target_utilization=self._mosaic_settings.target_utilization,
             spacing_pct=self._mosaic_settings.spacing,
             seed=self._layout_seed,
-            hero_index=self._selected_mosaic_idx or 0,
+            hero_index=self._resolve_mosaic_hero_index(),
             reserve_label_space=self._mosaic_settings.show_labels,
             cutouts=self._mosaic_cutouts,
             preserve_relative_sizes=preserve_sizes,
@@ -1078,18 +1375,27 @@ class MainWindow(QMainWindow):
         self._sync_all_views()
 
     def _on_mosaic_settings_changed(self, settings: MosaicSettings) -> None:
-        relayout = (
+        instant_relayout = (
             settings.layout_style != self._mosaic_settings.layout_style
-            or settings.target_utilization != self._mosaic_settings.target_utilization
-            or settings.spacing != self._mosaic_settings.spacing
             or settings.aspect_preset != self._mosaic_settings.aspect_preset
             or settings.orientation != self._mosaic_settings.orientation
             or settings.show_labels != self._mosaic_settings.show_labels
         )
+        slider_relayout = (
+            settings.target_utilization != self._mosaic_settings.target_utilization
+            or settings.spacing != self._mosaic_settings.spacing
+        )
         self._mosaic_settings = settings
-        if relayout and self._mosaic_items:
+        if instant_relayout and self._mosaic_items:
+            self._mosaic_relayout_timer.stop()
             self._run_mosaic_auto_layout(preserve_sizes=False)
-        self._sync_all_views()
+            self._sync_all_views()
+        elif slider_relayout and self._mosaic_items:
+            # Debounce heavy auto-layout + Voronoi packing while user drags slider!
+            self._mosaic_relayout_timer.start()
+        else:
+            # Fast visual-only update (blur, dim, label size/opacity, carousel splits, preview toggle)
+            self._mosaic_redraw_timer.start()
 
     def _on_mosaic_selected(self, idx: int) -> None:
         self._selected_mosaic_idx = idx if 0 <= idx < len(self._mosaic_items) else None
@@ -1104,15 +1410,9 @@ class MainWindow(QMainWindow):
             it.pos_y = py
             it.scale = scale
             it.rotation = rot
-            self._right_sidebar.set_selected_mosaic(idx, it, len(self._mosaic_items))
-            self._mosaic_canvas.set_state(
-                self._mosaic_settings,
-                self._mosaic_items,
-                self._mosaic_cutouts,
-                self._selected_mosaic_idx,
-                self._watermark,
-                self._logo_pixmap,
-            )
+            is_hero = idx == self._resolve_mosaic_hero_index()
+            self._right_sidebar.set_selected_mosaic(idx, it, len(self._mosaic_items), is_hero)
+            self._redraw_mosaic_canvas_only()
 
     def _on_sidebar_mosaic_edit(self, idx: int, patch: dict) -> None:
         if not (0 <= idx < len(self._mosaic_items)):
@@ -1121,6 +1421,7 @@ class MainWindow(QMainWindow):
         need_mask_rebuild = (
             patch.get("feather") != it.feather or patch.get("black_cut") != it.black_cut
         )
+        label_changed = patch.get("label") != it.label
         it.scale = patch["scale"]
         it.rotation = patch["rotation"]
         it.feather = patch["feather"]
@@ -1130,16 +1431,13 @@ class MainWindow(QMainWindow):
         it.show_label = patch["show_label"]
 
         if need_mask_rebuild:
-            self._rebuild_mosaic_cutout(it)
-        self._mosaic_canvas.set_state(
-            self._mosaic_settings,
-            self._mosaic_items,
-            self._mosaic_cutouts,
-            self._selected_mosaic_idx,
-            self._watermark,
-            self._logo_pixmap,
-        )
-        self._sync_bottom_hud(None, it)
+            self._pending_cutout_idx = idx
+            self._mosaic_cutout_timer.start()
+        else:
+            # Debounce canvas redraw so typing Catalog Name or dragging scale/rot is 60fps instant!
+            self._mosaic_redraw_timer.start()
+        if label_changed:
+            self._hud_mosaic_lbl.setText(it.label or it.image.name)
 
     def _open_lasso_dialog(self, idx: int) -> None:
         if not (0 <= idx < len(self._mosaic_items)):
@@ -1177,69 +1475,210 @@ class MainWindow(QMainWindow):
                 self._recompute_expansion_proposal()
             self._sync_all_views()
 
-    # --- Single Image & Crop Handlers ---
-    def _pick_single_image(self) -> None:
+    # --- Year-End Summary (01..12) Handlers ---
+    def _on_summary_settings_changed(self, settings: SummarySettings) -> None:
+        self._summary_settings = settings
+        self._sync_all_views()
+
+    def _on_summary_slot_selected(self, idx: int) -> None:
+        self._selected_summary_idx = idx if 0 <= idx < self._summary_settings.slot_count else None
+        self._sync_all_views()
+
+    def _on_canvas_summary_transform(self, idx: int, ox: float, oy: float, scale: float) -> None:
+        if 0 <= idx < len(self._summary_slots):
+            s = self._summary_slots[idx]
+            s.offset_x = ox
+            s.offset_y = oy
+            s.scale = scale
+            self._right_sidebar.set_selected_strip(idx, s)  # type: ignore[arg-type]
+            self._summary_canvas.set_state(
+                self._summary_settings,
+                self._summary_slots,
+                self._pixmaps,
+                self._selected_summary_idx,
+                self._watermark,
+                self._logo_pixmap,
+            )
+
+    def _load_image_into_summary_slot(self, idx: int, path: str) -> None:
+        try:
+            meta, pixmap = load_image_with_preview(path)
+            self._pixmaps[meta.file_path] = pixmap
+            slot = self._summary_slots[idx]
+            slot.image = meta
+            slot.reset_transform()
+            self._selected_summary_idx = idx
+        except Exception as exc:
+            QMessageBox.warning(self, tr("err_open_title"), str(exc))
+
+    def _pick_image_for_summary_slot(self, idx: int) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            tr("dlg_pick_single"),
+            tr("dlg_pick_strip", num=idx + 1),
             "",
             tr("dlg_filter_images"),
         )
         if path:
-            self._load_single_image_path(path)
+            self._load_image_into_summary_slot(idx, path)
+            self._sync_all_views()
 
-    def _load_single_image_path(self, path: str) -> None:
+    def _pick_batch_summary_images(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            tr("dlg_pick_batch"),
+            "",
+            tr("dlg_filter_images"),
+        )
+        if not paths:
+            return
+        count = self._summary_settings.slot_count
+        empty_indices = [i for i in range(count) if self._summary_slots[i].image is None]
+        targets = empty_indices if empty_indices else list(range(count))
+        for idx, p in zip(targets, paths):
+            self._load_image_into_summary_slot(idx, p)
+        self._sync_all_views()
+
+    def _on_files_dropped_on_summary(self, start_idx: int, paths: List[str]) -> None:
+        count = self._summary_settings.slot_count
+        for offset, p in enumerate(paths):
+            target = start_idx + offset
+            if target >= count:
+                break
+            self._load_image_into_summary_slot(target, p)
+        self._selected_summary_idx = start_idx
+        self._sync_all_views()
+
+    def _flip_summary_slot(self, idx: int) -> None:
+        if 0 <= idx < len(self._summary_slots):
+            s = self._summary_slots[idx]
+            s.number_side = "right" if s.number_side == "left" else "left"
+            self._sync_all_views()
+
+    def _swap_summary_slots(self, from_idx: int, to_idx: int) -> None:
+        count = self._summary_settings.slot_count
+        if from_idx == to_idx or not (0 <= from_idx < count) or not (0 <= to_idx < count):
+            return
+        a = self._summary_slots[from_idx]
+        b = self._summary_slots[to_idx]
+        # Swap images & transforms while keeping slot numbers (01, 02, ...) in order!
+        a.image, b.image = b.image, a.image
+        a.offset_x, b.offset_x = b.offset_x, a.offset_x
+        a.offset_y, b.offset_y = b.offset_y, a.offset_y
+        a.scale, b.scale = b.scale, a.scale
+        a.rotation, b.rotation = b.rotation, a.rotation
+        self._selected_summary_idx = to_idx
+        self._sync_all_views()
+
+    def _reset_summary_slot(self, idx: int) -> None:
+        if 0 <= idx < len(self._summary_slots):
+            self._summary_slots[idx].reset_transform()
+            self._sync_all_views()
+
+    def _clear_summary_slot(self, idx: int) -> None:
+        if 0 <= idx < len(self._summary_slots):
+            self._summary_slots[idx].image = None
+            self._summary_slots[idx].reset_transform()
+            self._sync_all_views()
+
+    # --- Classic / Bento Grid Handlers ---
+    def _on_bento_settings_changed(self, settings: BentoSettings) -> None:
+        self._bento_settings = settings
+        self._sync_all_views()
+
+    def _shuffle_bento_layout(self) -> None:
+        self._bento_settings.bento_seed += 1
+        self._sync_all_views()
+
+    def _on_bento_slot_selected(self, idx: int) -> None:
+        b_n = active_bento_slot_count(self._bento_settings)
+        self._selected_bento_idx = idx if 0 <= idx < b_n else None
+        self._sync_all_views()
+
+    def _on_canvas_bento_transform(self, idx: int, ox: float, oy: float, scale: float) -> None:
+        if 0 <= idx < len(self._bento_slots):
+            s = self._bento_slots[idx]
+            s.offset_x = ox
+            s.offset_y = oy
+            s.scale = scale
+            self._right_sidebar.set_selected_strip(idx, s)  # type: ignore[arg-type]
+            self._bento_canvas.set_state(
+                self._bento_settings,
+                self._bento_slots,
+                self._pixmaps,
+                self._selected_bento_idx,
+                self._watermark,
+                self._logo_pixmap,
+            )
+
+    def _load_image_into_bento_slot(self, idx: int, path: str) -> None:
         try:
             meta, pixmap = load_image_with_preview(path)
-            self._single_image = meta
-            self._single_pixmap = pixmap
-            self._crop_rect = compute_centered_crop_for_aspect(
-                meta.natural_width, meta.natural_height, self._crop_aspect
-            )
-            self._single_preview_mode = False
-            self._btn_crop_edit.setChecked(True)
-            self._sync_all_views()
-            self._crop_canvas.set_zoom_fit()
+            self._pixmaps[meta.file_path] = pixmap
+            slot = self._bento_slots[idx]
+            slot.image = meta
+            slot.reset_transform()
+            self._selected_bento_idx = idx
         except Exception as exc:
             QMessageBox.warning(self, tr("err_open_title"), str(exc))
 
-    def _on_crop_aspect_changed(self, preset: str) -> None:
-        self._crop_aspect = preset
-        if self._single_image is not None:
-            self._crop_rect = compute_centered_crop_for_aspect(
-                self._single_image.natural_width,
-                self._single_image.natural_height,
-                preset,
-            )
-        self._single_preview_mode = False
-        self._btn_crop_edit.setChecked(True)
-        self._sync_all_views()
-
-    def _on_crop_reset(self) -> None:
-        self._crop_aspect = "free"
-        self._crop_rect = CropRect(0.0, 0.0, 1.0, 1.0)
-        self._sync_all_views()
-
-    def _on_crop_changed(self, x: float, y: float, w: float, h: float) -> None:
-        self._crop_rect = CropRect(x, y, w, h)
-        self._left_sidebar.set_single_state(
-            self._single_image, self._crop_rect, self._crop_aspect
+    def _pick_image_for_bento_slot(self, idx: int) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("dlg_pick_strip", num=idx + 1),
+            "",
+            tr("dlg_filter_images"),
         )
-        self._sync_bottom_hud(None, None)
-        self._crop_canvas.set_state(
-            self._single_image,
-            self._single_pixmap,
-            self._crop_rect,
-            self._crop_aspect,
-            self._single_preview_mode,
-            self._watermark,
-            self._logo_pixmap,
-        )
+        if path:
+            self._load_image_into_bento_slot(idx, path)
+            self._sync_all_views()
 
-    def _on_single_view_toggled(self, idx: int) -> None:
-        self._single_preview_mode = idx == 1
+    def _pick_batch_bento_images(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            tr("dlg_pick_batch"),
+            "",
+            tr("dlg_filter_images"),
+        )
+        if not paths:
+            return
+        count = active_bento_slot_count(self._bento_settings)
+        empty_indices = [i for i in range(count) if self._bento_slots[i].image is None]
+        targets = empty_indices if empty_indices else list(range(count))
+        for idx, p in zip(targets, paths):
+            self._load_image_into_bento_slot(idx, p)
         self._sync_all_views()
-        self._crop_canvas.set_zoom_fit()
+
+    def _on_files_dropped_on_bento(self, start_idx: int, paths: List[str]) -> None:
+        count = active_bento_slot_count(self._bento_settings)
+        for offset, p in enumerate(paths):
+            target = start_idx + offset
+            if target >= count:
+                break
+            self._load_image_into_bento_slot(target, p)
+        self._selected_bento_idx = start_idx
+        self._sync_all_views()
+
+    def _swap_bento_slots(self, from_idx: int, to_idx: int) -> None:
+        count = active_bento_slot_count(self._bento_settings)
+        if from_idx == to_idx or not (0 <= from_idx < count) or not (0 <= to_idx < count):
+            return
+        self._bento_slots[from_idx], self._bento_slots[to_idx] = (
+            self._bento_slots[to_idx],
+            self._bento_slots[from_idx],
+        )
+        self._selected_bento_idx = to_idx
+        self._sync_all_views()
+
+    def _reset_bento_slot(self, idx: int) -> None:
+        if 0 <= idx < len(self._bento_slots):
+            self._bento_slots[idx].reset_transform()
+            self._sync_all_views()
+
+    def _clear_bento_slot(self, idx: int) -> None:
+        if 0 <= idx < len(self._bento_slots):
+            self._bento_slots[idx].image = None
+            self._bento_slots[idx].reset_transform()
+            self._sync_all_views()
 
     # --- Watermark & Presets Handlers ---
     def _on_watermark_changed(self, cfg: WatermarkConfig) -> None:
@@ -1267,30 +1706,22 @@ class MainWindow(QMainWindow):
                 self._logo_pixmap,
             )
         elif self._mode == "mosaic":
-            show_red = (
-                self._mosaic_settings.preview_expand
-                and not self._is_mosaic_expanded
-                and self._expansion_proposal is not None
-            )
-            self._mosaic_canvas.set_state(
-                self._mosaic_settings,
-                self._mosaic_items,
-                self._mosaic_cutouts,
-                self._selected_mosaic_idx,
+            self._redraw_mosaic_canvas_only()
+        elif self._mode == "summary":
+            self._summary_canvas.set_state(
+                self._summary_settings,
+                self._summary_slots,
+                self._pixmaps,
+                self._selected_summary_idx,
                 self._watermark,
                 self._logo_pixmap,
-                expansion_overlay=self._expansion_proposal.overlay_qimage
-                if self._expansion_proposal
-                else None,
-                show_expansion_overlay=show_red,
             )
         else:
-            self._crop_canvas.set_state(
-                self._single_image,
-                self._single_pixmap,
-                self._crop_rect,
-                self._crop_aspect,
-                self._single_preview_mode,
+            self._bento_canvas.set_state(
+                self._bento_settings,
+                self._bento_slots,
+                self._pixmaps,
+                self._selected_bento_idx,
                 self._watermark,
                 self._logo_pixmap,
             )
@@ -1332,8 +1763,10 @@ class MainWindow(QMainWindow):
             strips=self._strips,
             mosaic_settings=self._mosaic_settings,
             mosaic_items=self._mosaic_items,
-            single_image=self._single_image,
-            crop=self._crop_rect,
+            summary_settings=self._summary_settings,
+            summary_slots=self._summary_slots,
+            bento_settings=self._bento_settings,
+            bento_slots=self._bento_slots,
             watermark=self._watermark,
             logo_pixmap=self._logo_pixmap,
             parent=self,

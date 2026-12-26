@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-from .models import CropRect, GridSettings, MosaicSettings
+from .models import BentoSettings, CropRect, GridSettings, MosaicSettings, SummarySettings
 from .presets import resolve_canvas_dimensions, resolve_raw_dimensions
 
 ASPECT_RATIO_PRESETS = {
@@ -263,6 +263,95 @@ def compute_centered_crop_for_aspect(
         width=w,
         height=h,
     )
+
+
+def get_summary_logical_dimensions(settings: SummarySettings) -> Tuple[int, int]:
+    return resolve_canvas_dimensions(
+        settings.aspect_preset,
+        settings.orientation,
+        settings.custom_width,
+        settings.custom_height,
+        max_preview=2000,
+    )
+
+
+def get_summary_aspect_ratio(settings: SummarySettings) -> float:
+    w, h = resolve_raw_dimensions(
+        settings.aspect_preset,
+        settings.orientation,
+        settings.custom_width,
+        settings.custom_height,
+    )
+    return w / max(1, h)
+
+
+def get_bento_logical_dimensions(settings: BentoSettings) -> Tuple[int, int]:
+    return resolve_canvas_dimensions(
+        settings.aspect_preset,
+        settings.orientation,
+        settings.custom_width,
+        settings.custom_height,
+        max_preview=2000,
+    )
+
+
+def get_bento_aspect_ratio(settings: BentoSettings) -> float:
+    w, h = resolve_raw_dimensions(
+        settings.aspect_preset,
+        settings.orientation,
+        settings.custom_width,
+        settings.custom_height,
+    )
+    return w / max(1, h)
+
+
+def compute_strip_coverage_clearance(
+    geom: StripGeometry,
+    canvas_w: float,
+    canvas_h: float,
+    img_w: float,
+    img_h: float,
+    offset_x: float,
+    offset_y: float,
+    scale: float,
+    rotation_deg: float,
+) -> float:
+    """
+    Returns minimum clearance (in canvas pixels) between the visible clipped strip polygon
+    and the transformed image rectangle:
+    - < 0.0: image does NOT fully cover the strip (empty dark gap visible!)
+    - 0.0 .. ~8.0: image edge is touching / right at the strip border (show blue edge highlight!)
+    - > 8.0: comfortably covered
+    """
+    if img_w <= 0 or img_h <= 0:
+        return -999.0
+
+    vis = _clip_polygon_to_rect(geom.polygon, canvas_w, canvas_h)
+    if not vis:
+        return 0.0
+
+    base_scale = max(geom.bbox_width / img_w, geom.bbox_height / img_h)
+    final_scale = base_scale * scale
+    half_w = (img_w * final_scale) / 2.0
+    half_h = (img_h * final_scale) / 2.0
+
+    cx = geom.center_x + offset_x * canvas_w
+    cy = geom.center_y + offset_y * canvas_h
+    rad = math.radians(-rotation_deg)
+    cos_r = math.cos(rad)
+    sin_r = math.sin(rad)
+
+    min_clearance = float("inf")
+    for vx, vy in vis:
+        dx = vx - cx
+        dy = vy - cy
+        lx = dx * cos_r - dy * sin_r
+        ly = dx * sin_r + dy * cos_r
+        c_x = half_w - abs(lx)
+        c_y = half_h - abs(ly)
+        min_clearance = min(min_clearance, c_x, c_y)
+
+    return min_clearance
 
 
 def compute_dims_for_long_edge(long_edge: int, aspect: float) -> Tuple[int, int]:

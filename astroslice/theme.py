@@ -227,8 +227,21 @@ QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QFontComboBox:focus {
 }
 
 QComboBox::drop-down, QFontComboBox::drop-down {
-    border: none;
-    width: 20px;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 22px;
+    border-left: 1px solid #2b2b2b;
+    background-color: #1c1c1c;
+    border-top-right-radius: 5px;
+    border-bottom-right-radius: 5px;
+}
+
+QComboBox::down-arrow, QFontComboBox::down-arrow {
+    width: 0;
+    height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid #a3a3a3;
 }
 
 QComboBox QAbstractItemView, QFontComboBox QAbstractItemView {

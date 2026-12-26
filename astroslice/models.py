@@ -39,6 +39,10 @@ class GridSettings:
     border_width: int = 4  # px relative to 1920px reference
     border_color: str = "#000000"
     background_color: str = "#121212"
+    bg_mode: str = "solid"  # 'solid' | 'blur'
+    bg_blur: int = 35
+    bg_dim: int = 45
+    carousel_splits: int = 1  # 1 = off, 2..10 = Instagram Carousel slides
     carousel_splits: int = 1  # 1 = single image, 2..10 = split into Instagram carousel slides
 
 
@@ -122,7 +126,12 @@ class MosaicSettings:
     custom_width: int = 1600
     custom_height: int = 2400
     background_color: str = "#030305"
+    bg_mode: str = "solid"  # 'solid' | 'blur'
+    bg_blur: int = 40
+    bg_dim: int = 60
+    carousel_splits: int = 1  # 1 = off, 2..10 = Instagram Carousel slides
     layout_style: str = "organic"  # 'organic' | 'hero' | 'staggered'
+    hero_item_id: str = ""  # item_id chosen as centerpiece in 'hero' layout style
     target_utilization: float = 82.0  # 55..95 (%) target die/canvas utilization
     spacing: float = 3.0  # 0..15 (%) uniform spacing between objects
     preview_expand: bool = True  # highlight proposed red Voronoi mask expansion
@@ -131,6 +140,88 @@ class MosaicSettings:
     label_font_size: int = 24  # relative to 1920px reference
     label_color: str = "#e5e5e5"
     label_opacity: int = 85  # 0..100
+
+
+@dataclass
+class SummarySlot:
+    """Single numbered slot (01..12) in the Year-End Summary typographic mask layout."""
+
+    slot_id: str
+    number_text: str  # "01", "02", ..., "12"
+    number_side: str = "left"  # 'left' | 'right'
+    image: Optional[LoadedImage] = None
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+    scale: float = 1.0
+    rotation: float = 0.0
+
+    def reset_transform(self) -> None:
+        self.offset_x = 0.0
+        self.offset_y = 0.0
+        self.scale = 1.0
+        self.rotation = 0.0
+
+
+@dataclass
+class SummarySettings:
+    aspect_preset: str = "3:2"
+    orientation: str = "landscape"
+    custom_width: int = 2400
+    custom_height: int = 1600
+    slot_count: int = 12  # 6, 9, 12
+    columns: int = 3  # 2, 3, 4
+    show_title: bool = True
+    title_text: str = "2026 YEAR IN REVIEW"
+    title_font_family: str = "Impact"
+    title_size: int = 92  # relative to 1920px
+    title_color: str = "#ffffff"
+    number_font_family: str = "Impact"
+    number_shade: int = 38  # 0..80% dark tint on digits outside photo rect for legibility
+    cell_gap: int = 28  # px relative to 1920px
+    background_color: str = "#000000"
+    bg_mode: str = "solid"  # 'solid' | 'blur'
+    bg_blur: int = 38
+    bg_dim: int = 55
+    carousel_splits: int = 1  # 1 = off, 2..10 = Instagram Carousel slides
+
+
+@dataclass
+class BentoSlot:
+    """Single tile in the Classic Equal Grid / Bento Highlight Grid layout."""
+
+    slot_id: str
+    image: Optional[LoadedImage] = None
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+    scale: float = 1.0
+    rotation: float = 0.0
+
+    def reset_transform(self) -> None:
+        self.offset_x = 0.0
+        self.offset_y = 0.0
+        self.scale = 1.0
+        self.rotation = 0.0
+
+
+@dataclass
+class BentoSettings:
+    aspect_preset: str = "4:5"
+    orientation: str = "portrait"
+    custom_width: int = 1600
+    custom_height: int = 2000
+    style: str = "equal"  # 'equal' (classic rows x cols) | 'bento' (dynamic highlight tiles)
+    rows: int = 3  # 1..5 for equal grid
+    cols: int = 3  # 1..5 for equal grid
+    bento_count: int = 6  # 3..12 tiles for dynamic bento mode
+    bento_seed: int = 1
+    gap: int = 18  # px relative to 1920px
+    outer_padding: int = 28  # px relative to 1920px
+    corner_radius: int = 10  # px relative to 1920px
+    background_color: str = "#0c0c0e"
+    bg_mode: str = "solid"  # 'solid' | 'blur'
+    bg_blur: int = 35
+    bg_dim: int = 45
+    carousel_splits: int = 1  # 1 = off, 2..10 = Instagram Carousel slides
 
 
 @dataclass
