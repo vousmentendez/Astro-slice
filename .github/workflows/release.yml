@@ -72,7 +72,7 @@ jobs:
           path: dist/AstroSlice-Windows.zip
 
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
