@@ -41,6 +41,7 @@ from ..geometry import (
 from ..i18n import tr
 from ..image_utils import is_supported_image
 from ..models import GridSettings, StripItem, WatermarkConfig
+from ..presets import get_safe_area_for_preset
 
 
 class StripCanvasView(QGraphicsView):
@@ -277,6 +278,40 @@ class StripCanvasView(QGraphicsView):
             sel_item.setPen(sel_pen)
             sel_item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
             sel_item.setZValue(30)
+
+        # Optional Safe Area guide (e.g., YouTube Banner)
+        safe = get_safe_area_for_preset(self._grid_settings.aspect_preset)
+        if safe is not None:
+            sx, sy, sw, sh = safe
+            safe_rect = QGraphicsRectItem(QRectF(sx * w, sy * h, sw * w, sh * h), canvas_root)
+            spen = QPen(QColor(255, 255, 255, 110), max(1.5, w * 0.0012), Qt.PenStyle.DashLine)
+            safe_rect.setPen(spen)
+            safe_rect.setZValue(35)
+
+        # Optional Instagram Carousel Split vertical guides (preview-only)
+        splits = max(1, min(10, int(self._grid_settings.carousel_splits)))
+        if splits > 1:
+            split_pen = QPen(
+                QColor(110, 215, 255, 185),
+                max(2.0, max(w, h) * 0.0018),
+                Qt.PenStyle.DashLine,
+            )
+            slide_w = w / float(splits)
+            badge_font = QFont("Segoe UI")
+            badge_font.setPixelSize(max(13, round(min(w, h) * 0.022)))
+            badge_font.setBold(True)
+            for k in range(splits):
+                if k > 0:
+                    sx = k * slide_w
+                    sline = QGraphicsLineItem(sx, 0.0, sx, float(h), canvas_root)
+                    sline.setPen(split_pen)
+                    sline.setZValue(36)
+                lbl = QGraphicsSimpleTextItem(f"{k + 1}/{splits}", canvas_root)
+                lbl.setFont(badge_font)
+                lbl.setBrush(QBrush(QColor(110, 215, 255, 215)))
+                lb = lbl.boundingRect()
+                lbl.setPos(k * slide_w + (slide_w - lb.width()) / 2.0, max(10.0, h * 0.014))
+                lbl.setZValue(37)
 
         # Drag-over highlight overlay
         if (

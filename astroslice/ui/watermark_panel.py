@@ -195,13 +195,14 @@ class WatermarkPanel(QWidget):
         body_lay.addLayout(anchor_hdr)
 
         grid_box = QWidget()
-        grid_box.setStyleSheet("background-color: #141414; border-radius: 8px;")
+        grid_box.setObjectName("AnchorGrid")
         grid = QGridLayout(grid_box)
         grid.setContentsMargins(6, 6, 6, 6)
         grid.setSpacing(5)
         self._anchor_buttons: Dict[str, QPushButton] = {}
         for anchor_id, r, c in ANCHOR_POSITIONS:
             btn = QPushButton("●")
+            btn.setProperty("role", "icon")
             btn.setCheckable(True)
             btn.setFixedHeight(26)
             btn.clicked.connect(lambda checked=False, aid=anchor_id: self._select_anchor(aid))
@@ -339,7 +340,7 @@ class WatermarkPanel(QWidget):
             )
 
             del_btn = QPushButton("✕")
-            del_btn.setProperty("role", "danger")
+            del_btn.setProperty("role", "icon-danger")
             del_btn.setFixedSize(24, 22)
             del_btn.setToolTip(tr("wm_preset_delete_tip"))
             del_btn.clicked.connect(

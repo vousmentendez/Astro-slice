@@ -21,9 +21,18 @@ from PySide6.QtWidgets import (
 )
 
 from ..exporter import export_diagonal_grid, export_single_cropped, render_watermark_layer
-from ..geometry import compute_dims_for_long_edge, get_grid_aspect_ratio
+from ..geometry import compute_dims_for_long_edge, get_grid_aspect_ratio, get_mosaic_aspect_ratio
 from ..i18n import tr
-from ..models import CropRect, GridSettings, LoadedImage, StripItem, WatermarkConfig
+from ..models import (
+    CropRect,
+    GridSettings,
+    LoadedImage,
+    MosaicItem,
+    MosaicSettings,
+    StripItem,
+    WatermarkConfig,
+)
+from ..mosaic_renderer import export_mosaic
 from .widgets import SliderRow, make_divider
 
 PRESET_LONG_EDGES = {
@@ -45,11 +54,14 @@ class _ExportWorker(QThread):
         height: int,
         grid_settings: GridSettings,
         strips: List[StripItem],
+        mosaic_settings: MosaicSettings,
+        mosaic_items: List[MosaicItem],
         single_image: Optional[LoadedImage],
         crop: CropRect,
         watermark_layer: Optional[Tuple[QImage, QRectF]],
         fmt: str,
         jpeg_quality: int,
+        carousel_splits: int = 1,
     ) -> None:
         super().__init__()
         self._mode = mode
@@ -58,21 +70,38 @@ class _ExportWorker(QThread):
         self._height = height
         self._grid_settings = grid_settings
         self._strips = strips
+        self._mosaic_settings = mosaic_settings
+        self._mosaic_items = mosaic_items
         self._single_image = single_image
         self._crop = crop
         self._watermark_layer = watermark_layer
         self._fmt = fmt
         self._jpeg_quality = jpeg_quality
+        self._carousel_splits = carousel_splits
 
     def run(self) -> None:
         try:
             if self._mode == "grid":
-                export_diagonal_grid(
+                saved = export_diagonal_grid(
                     output_path=self._output_path,
                     width=self._width,
                     height=self._height,
                     grid_settings=self._grid_settings,
                     strips=self._strips,
+                    watermark_layer=self._watermark_layer,
+                    fmt=self._fmt,
+                    jpeg_quality=self._jpeg_quality,
+                    carousel_splits=self._carousel_splits,
+                )
+                self.finished_ok.emit("\n".join(saved))
+                return
+            elif self._mode == "mosaic":
+                export_mosaic(
+                    output_path=self._output_path,
+                    width=self._width,
+                    height=self._height,
+                    settings=self._mosaic_settings,
+                    items=self._mosaic_items,
                     watermark_layer=self._watermark_layer,
                     fmt=self._fmt,
                     jpeg_quality=self._jpeg_quality,
@@ -101,6 +130,8 @@ class ExportDialog(QDialog):
         mode: str,
         grid_settings: GridSettings,
         strips: List[StripItem],
+        mosaic_settings: MosaicSettings,
+        mosaic_items: List[MosaicItem],
         single_image: Optional[LoadedImage],
         crop: CropRect,
         watermark: WatermarkConfig,
@@ -115,6 +146,8 @@ class ExportDialog(QDialog):
         self._mode = mode
         self._grid_settings = grid_settings
         self._strips = strips
+        self._mosaic_settings = mosaic_settings
+        self._mosaic_items = mosaic_items
         self._single_image = single_image
         self._crop = crop
         self._watermark = watermark
@@ -125,6 +158,9 @@ class ExportDialog(QDialog):
         if mode == "single" and single_image is not None:
             self._orig_w = max(1, round(crop.width * single_image.natural_width))
             self._orig_h = max(1, round(crop.height * single_image.natural_height))
+        elif mode == "mosaic":
+            aspect = get_mosaic_aspect_ratio(mosaic_settings)
+            self._orig_w, self._orig_h = compute_dims_for_long_edge(3840, aspect)
         else:
             aspect = get_grid_aspect_ratio(grid_settings)
             self._orig_w, self._orig_h = compute_dims_for_long_edge(3840, aspect)
@@ -235,6 +271,21 @@ class ExportDialog(QDialog):
         )
         root.addWidget(self._quality_slider)
 
+        # Optional Carousel Split selector in Grid mode
+        self._split_spin: Optional[QSpinBox] = None
+        if self._mode == "grid":
+            sp_row = QHBoxLayout()
+            sp_lbl = QLabel(tr("export_carousel_splits"))
+            sp_lbl.setStyleSheet("color: #a3a3a3;")
+            self._split_spin = QSpinBox()
+            self._split_spin.setRange(1, 10)
+            self._split_spin.setValue(max(1, min(10, self._grid_settings.carousel_splits)))
+            self._split_spin.valueChanged.connect(lambda _: self._update_dim_summary())
+            sp_row.addWidget(sp_lbl)
+            sp_row.addStretch()
+            sp_row.addWidget(self._split_spin)
+            root.addLayout(sp_row)
+
         self._progress = QProgressBar()
         self._progress.setRange(0, 0)
         self._progress.setFixedHeight(6)
@@ -295,13 +346,22 @@ class ExportDialog(QDialog):
     def _update_dim_summary(self) -> None:
         w, h = self._target_dims()
         mp = (w * h) / 1_000_000.0
-        self._dims_lbl.setText(tr("export_out_dims", w=w, h=h, mp=mp))
+        splits = self._split_spin.value() if self._split_spin is not None else 1
+        if splits > 1:
+            sw = round(w / float(splits))
+            self._dims_lbl.setText(
+                tr("export_out_dims_split", w=w, h=h, n=splits, sw=sw, sh=h)
+            )
+        else:
+            self._dims_lbl.setText(tr("export_out_dims", w=w, h=h, mp=mp))
 
     def _start_export(self) -> None:
         ext = "png" if self._format == "png" else "jpg"
         if self._mode == "single" and self._single_image is not None:
             stem = Path(self._single_image.name).stem
             default_name = f"{stem}-edited.{ext}"
+        elif self._mode == "mosaic":
+            default_name = f"astroslice-mosaic-{len(self._mosaic_items)}objects.{ext}"
         else:
             default_name = f"astroslice-collage-{self._grid_settings.strip_count}strips.{ext}"
 
@@ -328,6 +388,7 @@ class ExportDialog(QDialog):
         self._export_btn.setText(tr("export_rendering"))
         self._progress.setVisible(True)
 
+        splits = self._split_spin.value() if self._split_spin is not None else 1
         self._worker = _ExportWorker(
             mode=self._mode,
             output_path=out_path,
@@ -335,11 +396,14 @@ class ExportDialog(QDialog):
             height=h,
             grid_settings=self._grid_settings,
             strips=self._strips,
+            mosaic_settings=self._mosaic_settings,
+            mosaic_items=self._mosaic_items,
             single_image=self._single_image,
             crop=self._crop,
             watermark_layer=wm_layer,
             fmt=self._format,
             jpeg_quality=round(self._quality_slider.value()),
+            carousel_splits=splits,
         )
         self._worker.finished_ok.connect(self._on_export_done)
         self._worker.failed.connect(self._on_export_failed)

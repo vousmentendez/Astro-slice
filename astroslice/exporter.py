@@ -168,7 +168,8 @@ def export_diagonal_grid(
     watermark_layer: Optional[Tuple[QImage, QRectF]],
     fmt: str,
     jpeg_quality: int,
-) -> None:
+    carousel_splits: int = 1,
+) -> List[str]:
     """
     Renders the Diagonal Strip Grid directly from ORIGINAL high-res image files
     using Pillow (EXIF-correct load + final PNG/JPG encode) and Qt6 QImage rasterizer
@@ -248,9 +249,23 @@ def export_diagonal_grid(
 
     painter.end()
 
-    # Convert to Pillow Image and save at requested format/quality
+    # Convert to Pillow Image and save (single file or N Instagram carousel slides)
     final_pil = qimage_to_pil(canvas)
-    _save_pil_image(final_pil, output_path, fmt, jpeg_quality)
+    splits = max(1, min(10, int(carousel_splits)))
+    if splits <= 1:
+        _save_pil_image(final_pil, output_path, fmt, jpeg_quality)
+        return [output_path]
+
+    base, ext = os.path.splitext(output_path)
+    saved_paths: List[str] = []
+    for k in range(splits):
+        x0 = round(k * width / float(splits))
+        x1 = round((k + 1) * width / float(splits))
+        tile = final_pil.crop((x0, 0, max(x0 + 1, x1), height))
+        tile_path = f"{base}_{k + 1}{ext}"
+        _save_pil_image(tile, tile_path, fmt, jpeg_quality)
+        saved_paths.append(tile_path)
+    return saved_paths
 
 
 def export_single_cropped(

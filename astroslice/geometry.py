@@ -4,7 +4,8 @@ import math
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-from .models import CropRect, GridSettings
+from .models import CropRect, GridSettings, MosaicSettings
+from .presets import resolve_canvas_dimensions, resolve_raw_dimensions
 
 ASPECT_RATIO_PRESETS = {
     "16:9": (1920, 1080),
@@ -28,22 +29,43 @@ def clamp(value: float, low: float, high: float) -> float:
 
 
 def get_grid_logical_dimensions(settings: GridSettings) -> Tuple[int, int]:
-    if settings.aspect_preset == "custom":
-        w = max(100, min(12000, int(settings.custom_width or 1920)))
-        h = max(100, min(12000, int(settings.custom_height or 1080)))
-        max_preview = 2000
-        scale = min(1.0, max_preview / max(w, h))
-        return max(100, round(w * scale)), max(100, round(h * scale))
-    return ASPECT_RATIO_PRESETS.get(settings.aspect_preset, (1920, 1080))
+    return resolve_canvas_dimensions(
+        settings.aspect_preset,
+        settings.orientation,
+        settings.custom_width,
+        settings.custom_height,
+        max_preview=2000,
+    )
 
 
 def get_grid_aspect_ratio(settings: GridSettings) -> float:
-    if settings.aspect_preset == "custom":
-        w = max(1, int(settings.custom_width or 1920))
-        h = max(1, int(settings.custom_height or 1080))
-        return w / h
-    w, h = ASPECT_RATIO_PRESETS.get(settings.aspect_preset, (1920, 1080))
-    return w / h
+    w, h = resolve_raw_dimensions(
+        settings.aspect_preset,
+        settings.orientation,
+        settings.custom_width,
+        settings.custom_height,
+    )
+    return w / max(1, h)
+
+
+def get_mosaic_logical_dimensions(settings: MosaicSettings) -> Tuple[int, int]:
+    return resolve_canvas_dimensions(
+        settings.aspect_preset,
+        settings.orientation,
+        settings.custom_width,
+        settings.custom_height,
+        max_preview=2000,
+    )
+
+
+def get_mosaic_aspect_ratio(settings: MosaicSettings) -> float:
+    w, h = resolve_raw_dimensions(
+        settings.aspect_preset,
+        settings.orientation,
+        settings.custom_width,
+        settings.custom_height,
+    )
+    return w / max(1, h)
 
 
 @dataclass

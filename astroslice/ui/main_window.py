@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Dict, List, Optional
 
+from PIL import Image
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap
+from PySide6.QtGui import QAction, QDesktopServices, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -23,23 +25,39 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
-from ..geometry import clamp, compute_centered_crop_for_aspect
+from ..geometry import clamp, compute_centered_crop_for_aspect, get_mosaic_logical_dimensions
 from ..i18n import SUPPORTED_LANGUAGES, get_language, get_language_badge, set_language, tr
-from ..image_utils import load_image_with_preview, load_logo_pixmap
+from ..image_utils import load_image_with_preview, load_logo_pixmap, load_original_pil
 from ..models import (
     CropRect,
     GridSettings,
     LoadedImage,
+    MosaicItem,
+    MosaicSettings,
     StripItem,
     WatermarkConfig,
     WatermarkPreset,
 )
+from ..mosaic_expand import (
+    ExpansionProposal,
+    apply_manual_lasso_expand,
+    compute_expansion_proposal,
+)
+from ..mosaic_layout import apply_auto_layout
+from ..mosaic_renderer import build_masked_cutout_qimage
 from ..paths import resource_path
-from ..storage import load_app_config, save_app_config
+from ..storage import (
+    load_app_config,
+    load_mosaic_session,
+    save_app_config,
+    save_mosaic_session,
+)
 from ..updater import UpdateCheckerThread
 from .crop_canvas import CropCanvasView
 from .export_dialog import ExportDialog
+from .lasso_dialog import LassoMaskDialog
 from .left_sidebar import LeftSidebar
+from .mosaic_canvas import MosaicCanvasView
 from .right_sidebar import RightSidebar
 from .strip_canvas import StripCanvasView
 
@@ -49,8 +67,8 @@ MAX_STRIPS = 15
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.resize(1380, 860)
-        self.setMinimumSize(1024, 680)
+        self.resize(1420, 880)
+        self.setMinimumSize(1060, 680)
 
         # Load config & language (defaults to English 'en')
         self._watermark, self._presets, saved_lang = load_app_config()
@@ -66,7 +84,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_png)))
 
         # Core Application State
-        self._mode: str = "grid"
+        self._mode: str = "grid"  # 'grid' | 'mosaic' | 'single'
         self._grid_settings = GridSettings()
         self._strips: List[StripItem] = [
             StripItem(strip_id=f"strip-{i + 1}") for i in range(MAX_STRIPS)
@@ -74,6 +92,30 @@ class MainWindow(QMainWindow):
         self._pixmaps: Dict[str, QPixmap] = {}
         self._selected_strip_idx: Optional[int] = 0
 
+        # Nebula Mosaic State (auto-restored from session.json so user never re-lassos!)
+        self._mosaic_settings, self._mosaic_items = load_mosaic_session()
+        self._mosaic_src_pils: Dict[str, Image.Image] = {}  # file_path -> preview PIL (max 1200px)
+        self._mosaic_cutouts: Dict[str, QImage] = {}  # item_id -> premultiplied cutout QImage
+        self._selected_mosaic_idx: Optional[int] = 0 if self._mosaic_items else None
+        self._layout_seed: int = 1
+        self._expansion_proposal: Optional[ExpansionProposal] = None
+        self._is_mosaic_expanded: bool = any(
+            it.expanded_mask_box is not None for it in self._mosaic_items
+        )
+        self._lasso_intro_shown: bool = False
+
+        # Hydrate preview pixmaps & cutouts for restored session items
+        for it in self._mosaic_items:
+            try:
+                _m, pix = load_image_with_preview(it.image.file_path)
+                self._pixmaps[it.image.file_path] = pix
+                self._rebuild_mosaic_cutout(it)
+            except Exception:
+                pass
+        if self._mosaic_items and not self._is_mosaic_expanded:
+            self._recompute_expansion_proposal()
+
+        # Single Image & Crop State
         self._single_image: Optional[LoadedImage] = None
         self._single_pixmap: Optional[QPixmap] = None
         self._crop_aspect: str = "free"
@@ -89,7 +131,7 @@ class MainWindow(QMainWindow):
         self._retranslate_all()
         self._sync_all_views()
 
-        # Start non-blocking GitHub Releases update check
+        # Non-blocking GitHub Releases update check
         self._updater = UpdateCheckerThread(self)
         self._updater.update_available.connect(self._on_update_available)
         self._updater.start()
@@ -110,10 +152,10 @@ class MainWindow(QMainWindow):
         tb.setSpacing(8)
 
         self._toggle_left_btn = QPushButton("◧")
-        self._toggle_left_btn.setProperty("role", "ghost")
+        self._toggle_left_btn.setProperty("role", "icon")
         self._toggle_left_btn.setCheckable(True)
         self._toggle_left_btn.setChecked(True)
-        self._toggle_left_btn.setFixedSize(32, 30)
+        self._toggle_left_btn.setFixedSize(30, 28)
         tb.addWidget(self._toggle_left_btn)
 
         # App Logo + Name
@@ -137,7 +179,6 @@ class MainWindow(QMainWindow):
         tb.addWidget(logo_lbl)
         tb.addWidget(brand_name)
 
-        # Subtle Update Badge (hidden until newer GitHub release is found)
         self._update_btn = QPushButton()
         self._update_btn.setVisible(False)
         self._update_btn.setStyleSheet(
@@ -150,11 +191,9 @@ class MainWindow(QMainWindow):
 
         tb.addStretch()
 
-        # Center Mode Switcher
+        # Center Mode Switcher: Diagonal Grid | Nebula Mosaic | Single / Crop
         mode_wrap = QFrame()
-        mode_wrap.setStyleSheet(
-            "background-color: #121212; border: 1px solid #2b2b2b; border-radius: 8px;"
-        )
+        mode_wrap.setObjectName("ModeWrap")
         mw_lay = QHBoxLayout(mode_wrap)
         mw_lay.setContentsMargins(3, 3, 3, 3)
         mw_lay.setSpacing(3)
@@ -162,15 +201,19 @@ class MainWindow(QMainWindow):
         self._btn_mode_grid = QPushButton()
         self._btn_mode_grid.setCheckable(True)
         self._btn_mode_grid.setChecked(True)
+        self._btn_mode_mosaic = QPushButton()
+        self._btn_mode_mosaic.setCheckable(True)
         self._btn_mode_single = QPushButton()
         self._btn_mode_single.setCheckable(True)
 
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
         self._mode_group.addButton(self._btn_mode_grid, 0)
-        self._mode_group.addButton(self._btn_mode_single, 1)
+        self._mode_group.addButton(self._btn_mode_mosaic, 1)
+        self._mode_group.addButton(self._btn_mode_single, 2)
 
         mw_lay.addWidget(self._btn_mode_grid)
+        mw_lay.addWidget(self._btn_mode_mosaic)
         mw_lay.addWidget(self._btn_mode_single)
         tb.addWidget(mode_wrap)
 
@@ -178,15 +221,13 @@ class MainWindow(QMainWindow):
 
         # Zoom Controls
         zoom_wrap = QFrame()
-        zoom_wrap.setStyleSheet(
-            "background-color: #121212; border: 1px solid #2b2b2b; border-radius: 8px;"
-        )
+        zoom_wrap.setObjectName("ZoomWrap")
         zw_lay = QHBoxLayout(zoom_wrap)
         zw_lay.setContentsMargins(3, 2, 3, 2)
         zw_lay.setSpacing(2)
 
         self._zoom_out_btn = QPushButton("−")
-        self._zoom_out_btn.setProperty("role", "ghost")
+        self._zoom_out_btn.setProperty("role", "icon")
         self._zoom_out_btn.setFixedSize(26, 26)
 
         self._zoom_fit_btn = QPushButton("Fit")
@@ -194,7 +235,7 @@ class MainWindow(QMainWindow):
         self._zoom_fit_btn.setMinimumWidth(72)
 
         self._zoom_in_btn = QPushButton("+")
-        self._zoom_in_btn.setProperty("role", "ghost")
+        self._zoom_in_btn.setProperty("role", "icon")
         self._zoom_in_btn.setFixedSize(26, 26)
 
         zw_lay.addWidget(self._zoom_out_btn)
@@ -202,7 +243,7 @@ class MainWindow(QMainWindow):
         zw_lay.addWidget(self._zoom_in_btn)
         tb.addWidget(zoom_wrap)
 
-        # Prominent Language Switcher Button (🌐 EN ▾)
+        # Language Switcher Button
         self._lang_btn = QPushButton()
         self._lang_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._lang_btn.setStyleSheet(
@@ -228,16 +269,16 @@ class MainWindow(QMainWindow):
         self._lang_btn.setMenu(self._lang_menu)
         tb.addWidget(self._lang_btn)
 
-        # Export Primary Button
+        # Export Button
         self._export_btn = QPushButton()
         self._export_btn.setProperty("role", "primary")
         tb.addWidget(self._export_btn)
 
         self._toggle_right_btn = QPushButton("◨")
-        self._toggle_right_btn.setProperty("role", "ghost")
+        self._toggle_right_btn.setProperty("role", "icon")
         self._toggle_right_btn.setCheckable(True)
         self._toggle_right_btn.setChecked(True)
-        self._toggle_right_btn.setFixedSize(32, 30)
+        self._toggle_right_btn.setFixedSize(30, 28)
         tb.addWidget(self._toggle_right_btn)
 
         main_lay.addWidget(top_bar)
@@ -256,16 +297,16 @@ class MainWindow(QMainWindow):
 
         self._canvas_stack = QStackedWidget()
         self._strip_canvas = StripCanvasView()
+        self._mosaic_canvas = MosaicCanvasView()
         self._crop_canvas = CropCanvasView()
         self._canvas_stack.addWidget(self._strip_canvas)
+        self._canvas_stack.addWidget(self._mosaic_canvas)
         self._canvas_stack.addWidget(self._crop_canvas)
         center_col.addWidget(self._canvas_stack, 1)
 
         # Bottom Context Bar
         self._bottom_bar = QFrame()
-        self._bottom_bar.setStyleSheet(
-            "background-color: #161616; border-top: 1px solid #282828;"
-        )
+        self._bottom_bar.setObjectName("BottomBar")
         self._bottom_bar.setFixedHeight(42)
         bb_lay = QHBoxLayout(self._bottom_bar)
         bb_lay.setContentsMargins(12, 4, 12, 4)
@@ -301,7 +342,42 @@ class MainWindow(QMainWindow):
         gh_lay.addStretch()
         self._bottom_stack.addWidget(grid_hud)
 
-        # Bottom page 1: Single Crop / Preview Switch
+        # Bottom page 1: Mosaic Quick Actions
+        mosaic_hud = QWidget()
+        mh_lay = QHBoxLayout(mosaic_hud)
+        mh_lay.setContentsMargins(0, 0, 0, 0)
+        mh_lay.setSpacing(6)
+        mh_lay.addStretch()
+
+        self._hud_mosaic_lbl = QLabel()
+        self._hud_mosaic_lbl.setProperty("role", "mono")
+        self._hud_mosaic_lbl.setStyleSheet(
+            "background-color: #242424; padding: 3px 8px; border-radius: 5px; color: #e5e5e5;"
+        )
+        self._hud_mosaic_lasso_btn = QPushButton()
+        self._hud_mosaic_draw_expand_btn = QPushButton()
+        self._hud_mosaic_draw_expand_btn.setCheckable(True)
+        self._hud_mosaic_shuffle_btn = QPushButton()
+        self._hud_mosaic_expand_btn = QPushButton()
+        self._hud_mosaic_expand_btn.setStyleSheet(
+            "QPushButton { background-color: #203b2a; color: #bbf7d0; "
+            "border: 1px solid #2f6b47; border-radius: 6px; padding: 4px 10px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #285238; color: #ffffff; }"
+            "QPushButton:disabled { background-color: #1b1b1b; color: #555555; border-color: #262626; }"
+        )
+        self._hud_mosaic_del_btn = QPushButton()
+        self._hud_mosaic_del_btn.setProperty("role", "danger")
+
+        mh_lay.addWidget(self._hud_mosaic_lbl)
+        mh_lay.addWidget(self._hud_mosaic_lasso_btn)
+        mh_lay.addWidget(self._hud_mosaic_draw_expand_btn)
+        mh_lay.addWidget(self._hud_mosaic_shuffle_btn)
+        mh_lay.addWidget(self._hud_mosaic_expand_btn)
+        mh_lay.addWidget(self._hud_mosaic_del_btn)
+        mh_lay.addStretch()
+        self._bottom_stack.addWidget(mosaic_hud)
+
+        # Bottom page 2: Single Crop / Preview Switch
         single_hud = QWidget()
         sh_lay = QHBoxLayout(single_hud)
         sh_lay.setContentsMargins(0, 0, 0, 0)
@@ -346,36 +422,65 @@ class MainWindow(QMainWindow):
         self._export_btn.clicked.connect(self._open_export_dialog)
         self._update_btn.clicked.connect(self._show_update_dialog)
 
+        # StripCanvas
         self._strip_canvas.strip_selected.connect(self._on_strip_selected)
         self._strip_canvas.strip_transform_changed.connect(self._on_canvas_strip_transform)
         self._strip_canvas.files_dropped_on_strip.connect(self._on_files_dropped_on_strip)
         self._strip_canvas.watermark_moved.connect(self._on_watermark_dragged)
         self._strip_canvas.zoom_scale_changed.connect(self._on_zoom_scale_updated)
 
+        # MosaicCanvas
+        self._mosaic_canvas.files_dropped.connect(self._add_mosaic_files)
+        self._mosaic_canvas.empty_clicked.connect(self._pick_mosaic_files)
+        self._mosaic_canvas.item_selected.connect(self._on_mosaic_selected)
+        self._mosaic_canvas.item_double_clicked.connect(self._open_lasso_dialog)
+        self._mosaic_canvas.item_transformed.connect(self._on_canvas_mosaic_transform)
+        self._mosaic_canvas.expand_lasso_drawn.connect(self._on_manual_expand_lasso_drawn)
+        self._mosaic_canvas.watermark_moved.connect(self._on_watermark_dragged)
+        self._mosaic_canvas.zoom_scale_changed.connect(self._on_zoom_scale_updated)
+
+        # CropCanvas
         self._crop_canvas.file_dropped.connect(self._load_single_image_path)
         self._crop_canvas.empty_clicked.connect(self._pick_single_image)
         self._crop_canvas.crop_changed.connect(self._on_crop_changed)
         self._crop_canvas.watermark_moved.connect(self._on_watermark_dragged)
         self._crop_canvas.zoom_scale_changed.connect(self._on_zoom_scale_updated)
 
+        # LeftSidebar
         self._left_sidebar.grid_settings_changed.connect(self._on_grid_settings_changed)
         self._left_sidebar.strip_selected.connect(self._on_strip_selected)
         self._left_sidebar.strip_upload_requested.connect(self._pick_image_for_strip)
         self._left_sidebar.batch_upload_requested.connect(self._pick_batch_images)
         self._left_sidebar.strips_swapped.connect(self._swap_strips)
         self._left_sidebar.strip_cleared.connect(self._clear_strip)
+
+        self._left_sidebar.mosaic_settings_changed.connect(self._on_mosaic_settings_changed)
+        self._left_sidebar.mosaic_shuffle_requested.connect(self._shuffle_mosaic_layout)
+        self._left_sidebar.mosaic_apply_expand_requested.connect(self._apply_mosaic_expansion)
+        self._left_sidebar.mosaic_revert_expand_requested.connect(self._revert_mosaic_expansion)
+        self._left_sidebar.mosaic_add_requested.connect(self._pick_mosaic_files)
+        self._left_sidebar.mosaic_item_selected.connect(self._on_mosaic_selected)
+        self._left_sidebar.mosaic_item_lasso_requested.connect(self._open_lasso_dialog)
+        self._left_sidebar.mosaic_item_removed.connect(self._remove_mosaic_item)
+
         self._left_sidebar.single_upload_requested.connect(self._pick_single_image)
         self._left_sidebar.crop_aspect_changed.connect(self._on_crop_aspect_changed)
         self._left_sidebar.crop_reset_requested.connect(self._on_crop_reset)
 
+        # RightSidebar & WatermarkPanel
         self._right_sidebar.strip_transform_edited.connect(self._on_sidebar_strip_transform)
         self._right_sidebar.strip_reset_requested.connect(self._reset_strip)
+        self._right_sidebar.mosaic_item_edited.connect(self._on_sidebar_mosaic_edit)
+        self._right_sidebar.mosaic_lasso_requested.connect(self._open_lasso_dialog)
+        self._right_sidebar.mosaic_layer_moved.connect(self._move_mosaic_layer)
+
         wm = self._right_sidebar.watermark_panel
         wm.config_changed.connect(self._on_watermark_changed)
         wm.preset_saved.connect(self._on_save_preset)
         wm.preset_applied.connect(self._on_apply_preset)
         wm.preset_deleted.connect(self._on_delete_preset)
 
+        # Bottom HUD buttons
         self._hud_add_btn.clicked.connect(
             lambda: self._pick_image_for_strip(self._selected_strip_idx or 0)
         )
@@ -395,6 +500,21 @@ class MainWindow(QMainWindow):
         self._hud_clear_btn.clicked.connect(
             lambda: self._clear_strip(self._selected_strip_idx or 0)
         )
+
+        self._hud_mosaic_lasso_btn.clicked.connect(
+            lambda: self._open_lasso_dialog(self._selected_mosaic_idx)
+            if self._selected_mosaic_idx is not None
+            else None
+        )
+        self._hud_mosaic_draw_expand_btn.toggled.connect(self._mosaic_canvas.set_lasso_fill_mode)
+        self._hud_mosaic_shuffle_btn.clicked.connect(self._shuffle_mosaic_layout)
+        self._hud_mosaic_expand_btn.clicked.connect(self._apply_mosaic_expansion)
+        self._hud_mosaic_del_btn.clicked.connect(
+            lambda: self._remove_mosaic_item(self._selected_mosaic_idx)
+            if self._selected_mosaic_idx is not None
+            else None
+        )
+
         self._single_view_group.idClicked.connect(self._on_single_view_toggled)
 
     # --- Localization ---
@@ -411,6 +531,7 @@ class MainWindow(QMainWindow):
         self._toggle_left_btn.setToolTip(tr("toggle_left_tip"))
         self._toggle_right_btn.setToolTip(tr("toggle_right_tip"))
         self._btn_mode_grid.setText(tr("mode_grid"))
+        self._btn_mode_mosaic.setText(tr("mode_mosaic"))
         self._btn_mode_single.setText(tr("mode_single"))
         self._zoom_in_btn.setToolTip(tr("zoom_in_tip"))
         self._zoom_out_btn.setToolTip(tr("zoom_out_tip"))
@@ -430,6 +551,13 @@ class MainWindow(QMainWindow):
         self._hud_right_btn.setText(tr("hud_move_right"))
         self._hud_reset_btn.setText(tr("reset_btn"))
         self._hud_clear_btn.setText(tr("hud_clear_img"))
+
+        self._hud_mosaic_lasso_btn.setText(tr("hud_mosaic_lasso"))
+        self._hud_mosaic_draw_expand_btn.setText(tr("hud_mosaic_draw_expand"))
+        self._hud_mosaic_shuffle_btn.setText(tr("hud_mosaic_shuffle"))
+        self._hud_mosaic_expand_btn.setText(tr("mosaic_apply_expand"))
+        self._hud_mosaic_del_btn.setText(tr("hud_mosaic_remove"))
+
         self._btn_crop_edit.setText(tr("hud_crop_edit"))
         self._btn_crop_preview.setText(tr("hud_crop_preview"))
 
@@ -484,9 +612,9 @@ class MainWindow(QMainWindow):
 
     # --- State Synchronization ---
     def _sync_all_views(self) -> None:
-        is_grid = self._mode == "grid"
-        self._canvas_stack.setCurrentIndex(0 if is_grid else 1)
-        self._bottom_stack.setCurrentIndex(0 if is_grid else 1)
+        mode_idx = {"grid": 0, "mosaic": 1, "single": 2}.get(self._mode, 0)
+        self._canvas_stack.setCurrentIndex(mode_idx)
+        self._bottom_stack.setCurrentIndex(mode_idx)
         self._left_sidebar.set_mode(self._mode)
         self._right_sidebar.set_mode(self._mode)
 
@@ -496,8 +624,27 @@ class MainWindow(QMainWindow):
         ):
             self._selected_strip_idx = self._grid_settings.strip_count - 1
 
+        if self._selected_mosaic_idx is not None and self._selected_mosaic_idx >= len(
+            self._mosaic_items
+        ):
+            self._selected_mosaic_idx = len(self._mosaic_items) - 1 if self._mosaic_items else None
+
         self._left_sidebar.set_grid_state(
             self._grid_settings, self._strips, self._pixmaps, self._selected_strip_idx
+        )
+        self._left_sidebar.set_mosaic_state(
+            self._mosaic_settings,
+            self._mosaic_items,
+            self._pixmaps,
+            self._selected_mosaic_idx,
+            core_util=self._expansion_proposal.core_utilization
+            if self._expansion_proposal
+            else None,
+            expanded_util=self._expansion_proposal.expanded_utilization
+            if self._expansion_proposal
+            else None,
+            has_proposal=self._expansion_proposal is not None and len(self._mosaic_items) > 0,
+            is_expanded=self._is_mosaic_expanded,
         )
         self._left_sidebar.set_single_state(
             self._single_image, self._crop_rect, self._crop_aspect
@@ -509,10 +656,20 @@ class MainWindow(QMainWindow):
             and 0 <= self._selected_strip_idx < self._grid_settings.strip_count
             else None
         )
+        active_mosaic = (
+            self._mosaic_items[self._selected_mosaic_idx]
+            if self._selected_mosaic_idx is not None
+            and 0 <= self._selected_mosaic_idx < len(self._mosaic_items)
+            else None
+        )
+
         self._right_sidebar.set_selected_strip(self._selected_strip_idx, active_strip)
+        self._right_sidebar.set_selected_mosaic(
+            self._selected_mosaic_idx, active_mosaic, len(self._mosaic_items)
+        )
         self._right_sidebar.set_watermark_state(self._watermark, self._presets)
 
-        if is_grid:
+        if self._mode == "grid":
             self._strip_canvas.set_state(
                 self._grid_settings,
                 self._strips,
@@ -520,6 +677,24 @@ class MainWindow(QMainWindow):
                 self._selected_strip_idx,
                 self._watermark,
                 self._logo_pixmap,
+            )
+        elif self._mode == "mosaic":
+            show_red = (
+                self._mosaic_settings.preview_expand
+                and not self._is_mosaic_expanded
+                and self._expansion_proposal is not None
+            )
+            self._mosaic_canvas.set_state(
+                self._mosaic_settings,
+                self._mosaic_items,
+                self._mosaic_cutouts,
+                self._selected_mosaic_idx,
+                self._watermark,
+                self._logo_pixmap,
+                expansion_overlay=self._expansion_proposal.overlay_qimage
+                if self._expansion_proposal
+                else None,
+                show_expansion_overlay=show_red,
             )
         else:
             self._crop_canvas.set_state(
@@ -532,16 +707,22 @@ class MainWindow(QMainWindow):
                 self._logo_pixmap,
             )
 
-        self._sync_bottom_hud(active_strip)
+        self._sync_bottom_hud(active_strip, active_mosaic)
 
-        can_export = (
-            any(s.image is not None for s in self._strips[: self._grid_settings.strip_count])
-            if is_grid
-            else self._single_image is not None
-        )
+        if self._mode == "grid":
+            can_export = any(
+                s.image is not None for s in self._strips[: self._grid_settings.strip_count]
+            )
+        elif self._mode == "mosaic":
+            can_export = len(self._mosaic_items) > 0
+        else:
+            can_export = self._single_image is not None
         self._export_btn.setEnabled(can_export)
 
-    def _sync_bottom_hud(self, active_strip: Optional[StripItem]) -> None:
+    def _sync_bottom_hud(
+        self, active_strip: Optional[StripItem], active_mosaic: Optional[MosaicItem]
+    ) -> None:
+        # Grid HUD
         idx = self._selected_strip_idx
         has_sel = idx is not None and 0 <= idx < self._grid_settings.strip_count
         self._hud_strip_lbl.setText(
@@ -557,6 +738,26 @@ class MainWindow(QMainWindow):
         self._hud_reset_btn.setEnabled(has_img)
         self._hud_clear_btn.setEnabled(has_img)
 
+        # Mosaic HUD
+        if active_mosaic is not None:
+            self._hud_mosaic_lbl.setText(active_mosaic.label or active_mosaic.image.name)
+            self._hud_mosaic_lasso_btn.setEnabled(True)
+            self._hud_mosaic_draw_expand_btn.setEnabled(True)
+            self._hud_mosaic_del_btn.setEnabled(True)
+        else:
+            self._hud_mosaic_lbl.setText(tr("hud_mosaic_none"))
+            self._hud_mosaic_lasso_btn.setEnabled(False)
+            self._hud_mosaic_draw_expand_btn.setChecked(False)
+            self._hud_mosaic_draw_expand_btn.setEnabled(False)
+            self._hud_mosaic_del_btn.setEnabled(False)
+        self._hud_mosaic_shuffle_btn.setEnabled(len(self._mosaic_items) > 0)
+        self._hud_mosaic_expand_btn.setVisible(
+            self._expansion_proposal is not None
+            and not self._is_mosaic_expanded
+            and len(self._mosaic_items) > 0
+        )
+
+        # Single HUD
         if self._single_image is not None:
             cw = round(self._crop_rect.width * self._single_image.natural_width)
             ch = round(self._crop_rect.height * self._single_image.natural_height)
@@ -568,34 +769,42 @@ class MainWindow(QMainWindow):
             self._btn_crop_edit.setEnabled(False)
             self._btn_crop_preview.setEnabled(False)
 
-    # --- Handlers ---
+    def set_initial_mode(self, mode: str) -> None:
+        idx = {"grid": 0, "mosaic": 1, "single": 2}.get(mode, 0)
+        self._mode_group.blockSignals(True)
+        btn = self._mode_group.button(idx)
+        if btn is not None:
+            btn.setChecked(True)
+        self._mode_group.blockSignals(False)
+        self._on_mode_switched(idx)
+
+    # --- Mode & Zoom Handlers ---
     def _on_mode_switched(self, idx: int) -> None:
-        self._mode = "grid" if idx == 0 else "single"
+        self._mode = ("grid", "mosaic", "single")[idx]
         self._sync_all_views()
         self._on_zoom_fit()
 
-    def _on_zoom_in(self) -> None:
+    def _active_canvas(self):
         if self._mode == "grid":
-            self._strip_canvas.zoom_in()
-        else:
-            self._crop_canvas.zoom_in()
+            return self._strip_canvas
+        if self._mode == "mosaic":
+            return self._mosaic_canvas
+        return self._crop_canvas
+
+    def _on_zoom_in(self) -> None:
+        self._active_canvas().zoom_in()
 
     def _on_zoom_out(self) -> None:
-        if self._mode == "grid":
-            self._strip_canvas.zoom_out()
-        else:
-            self._crop_canvas.zoom_out()
+        self._active_canvas().zoom_out()
 
     def _on_zoom_fit(self) -> None:
-        if self._mode == "grid":
-            self._strip_canvas.set_zoom_fit()
-        else:
-            self._crop_canvas.set_zoom_fit()
+        self._active_canvas().set_zoom_fit()
 
     def _on_zoom_scale_updated(self, scale: float) -> None:
         self._last_zoom_pct = max(1, round(scale * 100))
         self._zoom_fit_btn.setText(tr("fit_label", pct=self._last_zoom_pct))
 
+    # --- Diagonal Grid Handlers ---
     def _on_grid_settings_changed(self, settings: GridSettings) -> None:
         self._grid_settings = settings
         self._sync_all_views()
@@ -710,6 +919,264 @@ class MainWindow(QMainWindow):
             self._strips[idx].reset_transform()
             self._sync_all_views()
 
+    # --- Nebula Mosaic Handlers ---
+    def _ensure_mosaic_pil(self, file_path: str) -> Image.Image:
+        if file_path not in self._mosaic_src_pils:
+            pil = load_original_pil(file_path)
+            if max(pil.size) > 1200:
+                pil.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+            self._mosaic_src_pils[file_path] = pil
+        return self._mosaic_src_pils[file_path]
+
+    def _rebuild_mosaic_cutout(self, item: MosaicItem) -> None:
+        src_pil = self._ensure_mosaic_pil(item.image.file_path)
+        self._mosaic_cutouts[item.item_id] = build_masked_cutout_qimage(
+            src_pil, item, max_edge=850
+        )
+
+    def _pick_mosaic_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            tr("dlg_pick_mosaic"),
+            "",
+            tr("dlg_filter_images"),
+        )
+        if paths:
+            self._add_mosaic_files(paths)
+
+    def _add_mosaic_files(self, paths: List[str], prompt_lasso: bool = True) -> None:
+        added_items: List[MosaicItem] = []
+        total = len(paths)
+        skip_remaining = False
+
+        for idx_in_batch, p in enumerate(paths):
+            try:
+                meta, pixmap = load_image_with_preview(p)
+                self._pixmaps[meta.file_path] = pixmap
+                item = MosaicItem(
+                    item_id=f"m-{int(time.time() * 1000)}-{len(self._mosaic_items)}-{idx_in_batch}",
+                    image=meta,
+                    label=Path(meta.name).stem,
+                )
+
+                # Prompt user to Lasso-crop each newly imported nebula by default
+                if prompt_lasso and not skip_remaining:
+                    show_intro = not self._lasso_intro_shown
+                    if show_intro:
+                        self._lasso_intro_shown = True
+                    dlg = LassoMaskDialog(
+                        item,
+                        self,
+                        batch_index=idx_in_batch + 1,
+                        batch_total=total,
+                        default_freehand=True,
+                        show_intro_popup=show_intro,
+                    )
+                    res = dlg.exec()
+                    if res == QDialog.DialogCode.Rejected:
+                        # User cancelled this photo -> skip adding it
+                        continue
+                    if res == LassoMaskDialog.RESULT_SKIP_REST:
+                        skip_remaining = True
+
+                self._rebuild_mosaic_cutout(item)
+                self._mosaic_items.append(item)
+                added_items.append(item)
+            except Exception as exc:
+                QMessageBox.warning(self, tr("err_open_title"), str(exc))
+
+        if added_items:
+            self._selected_mosaic_idx = len(self._mosaic_items) - 1
+            self._run_mosaic_auto_layout(preserve_sizes=len(self._mosaic_items) > len(added_items))
+            self._sync_all_views()
+
+    def _recompute_expansion_proposal(self) -> None:
+        if not self._mosaic_items:
+            self._expansion_proposal = None
+            return
+        w, h = get_mosaic_logical_dimensions(self._mosaic_settings)
+        for it in self._mosaic_items:
+            self._ensure_mosaic_pil(it.image.file_path)
+        self._expansion_proposal = compute_expansion_proposal(
+            self._mosaic_items,
+            self._mosaic_cutouts,
+            w,
+            h,
+            spacing_pct=self._mosaic_settings.spacing,
+            src_pils=self._mosaic_src_pils,
+        )
+
+    def _on_manual_expand_lasso_drawn(self, idx: int, norm_pts: list) -> None:
+        if not (0 <= idx < len(self._mosaic_items)):
+            return
+        it = self._mosaic_items[idx]
+        w, h = get_mosaic_logical_dimensions(self._mosaic_settings)
+        if apply_manual_lasso_expand(it, norm_pts, float(w), float(h)):
+            self._rebuild_mosaic_cutout(it)
+            self._is_mosaic_expanded = True
+            save_mosaic_session(self._mosaic_settings, self._mosaic_items)
+            self._sync_all_views()
+
+    def _clear_all_expansions(self) -> None:
+        if not self._is_mosaic_expanded:
+            return
+        for it in self._mosaic_items:
+            it.clear_expansion()
+            self._rebuild_mosaic_cutout(it)
+        self._is_mosaic_expanded = False
+
+    def _apply_mosaic_expansion(self) -> None:
+        if self._expansion_proposal is None or not self._mosaic_items:
+            return
+        for it in self._mosaic_items:
+            prop = self._expansion_proposal.per_item.get(it.item_id)
+            if prop is None:
+                continue
+            if it.pre_expand_pose is None:
+                it.pre_expand_pose = (it.pos_x, it.pos_y, it.scale)
+            it.expanded_mask_box = prop.source_box
+            it.expanded_mask_png = prop.mask_png
+            it.pos_x = prop.new_pos_x
+            it.pos_y = prop.new_pos_y
+            it.scale = prop.new_scale
+            self._rebuild_mosaic_cutout(it)
+        self._is_mosaic_expanded = True
+        save_mosaic_session(self._mosaic_settings, self._mosaic_items)
+        self._sync_all_views()
+
+    def _revert_mosaic_expansion(self) -> None:
+        self._clear_all_expansions()
+        self._recompute_expansion_proposal()
+        save_mosaic_session(self._mosaic_settings, self._mosaic_items)
+        self._sync_all_views()
+
+    def _run_mosaic_auto_layout(self, preserve_sizes: bool = False) -> None:
+        if not self._mosaic_items:
+            self._expansion_proposal = None
+            return
+        self._clear_all_expansions()
+        w, h = get_mosaic_logical_dimensions(self._mosaic_settings)
+        apply_auto_layout(
+            self._mosaic_items,
+            float(w),
+            float(h),
+            style=self._mosaic_settings.layout_style,
+            target_utilization=self._mosaic_settings.target_utilization,
+            spacing_pct=self._mosaic_settings.spacing,
+            seed=self._layout_seed,
+            hero_index=self._selected_mosaic_idx or 0,
+            reserve_label_space=self._mosaic_settings.show_labels,
+            cutouts=self._mosaic_cutouts,
+            preserve_relative_sizes=preserve_sizes,
+        )
+        self._recompute_expansion_proposal()
+        save_mosaic_session(self._mosaic_settings, self._mosaic_items)
+
+    def _shuffle_mosaic_layout(self) -> None:
+        self._layout_seed += 1
+        self._run_mosaic_auto_layout(preserve_sizes=False)
+        self._sync_all_views()
+
+    def _on_mosaic_settings_changed(self, settings: MosaicSettings) -> None:
+        relayout = (
+            settings.layout_style != self._mosaic_settings.layout_style
+            or settings.target_utilization != self._mosaic_settings.target_utilization
+            or settings.spacing != self._mosaic_settings.spacing
+            or settings.aspect_preset != self._mosaic_settings.aspect_preset
+            or settings.orientation != self._mosaic_settings.orientation
+            or settings.show_labels != self._mosaic_settings.show_labels
+        )
+        self._mosaic_settings = settings
+        if relayout and self._mosaic_items:
+            self._run_mosaic_auto_layout(preserve_sizes=False)
+        self._sync_all_views()
+
+    def _on_mosaic_selected(self, idx: int) -> None:
+        self._selected_mosaic_idx = idx if 0 <= idx < len(self._mosaic_items) else None
+        self._sync_all_views()
+
+    def _on_canvas_mosaic_transform(
+        self, idx: int, px: float, py: float, scale: float, rot: float
+    ) -> None:
+        if 0 <= idx < len(self._mosaic_items):
+            it = self._mosaic_items[idx]
+            it.pos_x = px
+            it.pos_y = py
+            it.scale = scale
+            it.rotation = rot
+            self._right_sidebar.set_selected_mosaic(idx, it, len(self._mosaic_items))
+            self._mosaic_canvas.set_state(
+                self._mosaic_settings,
+                self._mosaic_items,
+                self._mosaic_cutouts,
+                self._selected_mosaic_idx,
+                self._watermark,
+                self._logo_pixmap,
+            )
+
+    def _on_sidebar_mosaic_edit(self, idx: int, patch: dict) -> None:
+        if not (0 <= idx < len(self._mosaic_items)):
+            return
+        it = self._mosaic_items[idx]
+        need_mask_rebuild = (
+            patch.get("feather") != it.feather or patch.get("black_cut") != it.black_cut
+        )
+        it.scale = patch["scale"]
+        it.rotation = patch["rotation"]
+        it.feather = patch["feather"]
+        it.black_cut = patch["black_cut"]
+        it.blend_mode = patch["blend_mode"]
+        it.label = patch["label"]
+        it.show_label = patch["show_label"]
+
+        if need_mask_rebuild:
+            self._rebuild_mosaic_cutout(it)
+        self._mosaic_canvas.set_state(
+            self._mosaic_settings,
+            self._mosaic_items,
+            self._mosaic_cutouts,
+            self._selected_mosaic_idx,
+            self._watermark,
+            self._logo_pixmap,
+        )
+        self._sync_bottom_hud(None, it)
+
+    def _open_lasso_dialog(self, idx: int) -> None:
+        if not (0 <= idx < len(self._mosaic_items)):
+            return
+        it = self._mosaic_items[idx]
+        if it.expanded_mask_box is not None:
+            it.clear_expansion()
+            self._is_mosaic_expanded = False
+        dlg = LassoMaskDialog(it, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._rebuild_mosaic_cutout(it)
+            self._recompute_expansion_proposal()
+            self._sync_all_views()
+
+    def _move_mosaic_layer(self, idx: int, delta: int) -> None:
+        target = idx + delta
+        if 0 <= idx < len(self._mosaic_items) and 0 <= target < len(self._mosaic_items):
+            self._mosaic_items[idx], self._mosaic_items[target] = (
+                self._mosaic_items[target],
+                self._mosaic_items[idx],
+            )
+            self._selected_mosaic_idx = target
+            self._sync_all_views()
+
+    def _remove_mosaic_item(self, idx: int) -> None:
+        if 0 <= idx < len(self._mosaic_items):
+            removed = self._mosaic_items.pop(idx)
+            self._mosaic_cutouts.pop(removed.item_id, None)
+            if not self._mosaic_items:
+                self._selected_mosaic_idx = None
+                self._expansion_proposal = None
+                self._is_mosaic_expanded = False
+            else:
+                self._selected_mosaic_idx = min(idx, len(self._mosaic_items) - 1)
+                self._recompute_expansion_proposal()
+            self._sync_all_views()
+
     # --- Single Image & Crop Handlers ---
     def _pick_single_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -758,7 +1225,7 @@ class MainWindow(QMainWindow):
         self._left_sidebar.set_single_state(
             self._single_image, self._crop_rect, self._crop_aspect
         )
-        self._sync_bottom_hud(None)
+        self._sync_bottom_hud(None, None)
         self._crop_canvas.set_state(
             self._single_image,
             self._single_pixmap,
@@ -799,6 +1266,24 @@ class MainWindow(QMainWindow):
                 self._watermark,
                 self._logo_pixmap,
             )
+        elif self._mode == "mosaic":
+            show_red = (
+                self._mosaic_settings.preview_expand
+                and not self._is_mosaic_expanded
+                and self._expansion_proposal is not None
+            )
+            self._mosaic_canvas.set_state(
+                self._mosaic_settings,
+                self._mosaic_items,
+                self._mosaic_cutouts,
+                self._selected_mosaic_idx,
+                self._watermark,
+                self._logo_pixmap,
+                expansion_overlay=self._expansion_proposal.overlay_qimage
+                if self._expansion_proposal
+                else None,
+                show_expansion_overlay=show_red,
+            )
         else:
             self._crop_canvas.set_state(
                 self._single_image,
@@ -827,7 +1312,7 @@ class MainWindow(QMainWindow):
             if p.preset_id == preset_id:
                 applied = WatermarkConfig.from_dict(p.config.to_dict())
                 applied.enabled = True
-                if applied.logo_path != self._watermark.logo_path:
+                if applied.logo_path != self._watermark.logo_path or self._logo_pixmap is None:
                     self._logo_pixmap = load_logo_pixmap(applied.logo_path)
                 self._watermark = applied
                 save_app_config(self._watermark, self._presets, get_language())
@@ -845,6 +1330,8 @@ class MainWindow(QMainWindow):
             mode=self._mode,
             grid_settings=self._grid_settings,
             strips=self._strips,
+            mosaic_settings=self._mosaic_settings,
+            mosaic_items=self._mosaic_items,
             single_image=self._single_image,
             crop=self._crop_rect,
             watermark=self._watermark,

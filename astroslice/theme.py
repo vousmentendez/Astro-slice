@@ -14,26 +14,42 @@ QWidget {
     font-size: 12px;
 }
 
-/* Panels & Containers */
-#TopBar {
+/* Scoped Panels & Containers (never bleed into child buttons!) */
+QFrame#TopBar {
     background-color: #181818;
     border-bottom: 1px solid #2a2a2a;
 }
 
-#LeftSidebar {
+QFrame#LeftSidebar {
     background-color: #1a1a1a;
     border-right: 1px solid #2a2a2a;
 }
 
-#RightSidebar {
+QFrame#RightSidebar {
     background-color: #1a1a1a;
     border-left: 1px solid #2a2a2a;
 }
 
-#FloatingHud {
-    background-color: rgba(30, 30, 30, 238);
-    border: 1px solid #3a3a3a;
-    border-radius: 10px;
+QFrame#ModeWrap, QFrame#ZoomWrap {
+    background-color: #121212;
+    border: 1px solid #2b2b2b;
+    border-radius: 8px;
+}
+
+QFrame#BottomBar {
+    background-color: #161616;
+    border-top: 1px solid #282828;
+}
+
+QFrame#SingleInfoBox {
+    background-color: #141414;
+    border: 1px solid #2a2a2a;
+    border-radius: 8px;
+}
+
+QWidget#AnchorGrid {
+    background-color: #141414;
+    border-radius: 8px;
 }
 
 QScrollArea {
@@ -64,10 +80,10 @@ QLabel[role="mono"] {
     font-size: 11px;
 }
 
-/* Buttons */
+/* Standard Buttons */
 QPushButton {
     background-color: #242424;
-    color: #e5e5e5;
+    color: #d8d8d8;
     border: 1px solid #333333;
     border-radius: 6px;
     padding: 5px 10px;
@@ -75,7 +91,8 @@ QPushButton {
 
 QPushButton:hover {
     background-color: #2f2f2f;
-    border-color: #4a4a4a;
+    border-color: #4d4d4d;
+    color: #ffffff;
 }
 
 QPushButton:pressed {
@@ -84,15 +101,21 @@ QPushButton:pressed {
 
 QPushButton:disabled {
     color: #555555;
-    background-color: #1c1c1c;
+    background-color: #1b1b1b;
     border-color: #262626;
 }
 
-QPushButton[checked="true"], QPushButton:checked {
+QPushButton:checked {
     background-color: #e5e5e5;
     color: #121212;
     border-color: #e5e5e5;
     font-weight: 600;
+}
+
+QPushButton:checked:hover {
+    background-color: #ffffff;
+    color: #121212;
+    border-color: #ffffff;
 }
 
 QPushButton[role="primary"] {
@@ -106,12 +129,19 @@ QPushButton[role="primary"] {
 QPushButton[role="primary"]:hover {
     background-color: #ffffff;
     border-color: #ffffff;
+    color: #121212;
 }
 
 QPushButton[role="primary"]:disabled {
     background-color: #2e2e2e;
     color: #666666;
     border-color: #2e2e2e;
+}
+
+QPushButton[role="danger"] {
+    background-color: #242424;
+    color: #d4d4d4;
+    border: 1px solid #333333;
 }
 
 QPushButton[role="danger"]:hover {
@@ -122,6 +152,7 @@ QPushButton[role="danger"]:hover {
 
 QPushButton[role="ghost"] {
     background-color: transparent;
+    color: #d4d4d4;
     border: 1px solid transparent;
     padding: 4px 8px;
 }
@@ -129,12 +160,56 @@ QPushButton[role="ghost"] {
 QPushButton[role="ghost"]:hover {
     background-color: #2a2a2a;
     border-color: #363636;
+    color: #ffffff;
 }
 
 QPushButton[role="ghost"]:checked {
     background-color: #303030;
     color: #ffffff;
-    border-color: #444444;
+    border-color: #484848;
+}
+
+/* Compact Icon Buttons (zero horizontal padding so symbols never clip!) */
+QPushButton[role="icon"] {
+    background-color: #242424;
+    color: #d8d8d8;
+    border: 1px solid #333333;
+    border-radius: 5px;
+    padding: 0px;
+    font-size: 12px;
+}
+
+QPushButton[role="icon"]:hover {
+    background-color: #323232;
+    border-color: #505050;
+    color: #ffffff;
+}
+
+QPushButton[role="icon"]:checked {
+    background-color: #e5e5e5;
+    color: #121212;
+    border-color: #e5e5e5;
+}
+
+QPushButton[role="icon"]:disabled {
+    color: #4a4a4a;
+    background-color: #1a1a1a;
+    border-color: #252525;
+}
+
+QPushButton[role="icon-danger"] {
+    background-color: #242424;
+    color: #a3a3a3;
+    border: 1px solid #333333;
+    border-radius: 5px;
+    padding: 0px;
+    font-size: 11px;
+}
+
+QPushButton[role="icon-danger"]:hover {
+    background-color: #4c1d1d;
+    border-color: #7f2d2d;
+    color: #fca5a5;
 }
 
 /* Inputs */
@@ -207,7 +282,7 @@ QCheckBox::indicator:checked {
     border-color: #e5e5e5;
 }
 
-/* ListWidget for Strip Manager & Presets */
+/* ListWidget for Strip Manager, Objects & Presets */
 QListWidget {
     background-color: #141414;
     border: 1px solid #2a2a2a;
@@ -220,7 +295,7 @@ QListWidget::item {
     background-color: #1a1a1a;
     border: 1px solid #262626;
     border-radius: 6px;
-    padding: 4px 6px;
+    padding: 3px 4px;
     margin: 2px 0;
 }
 
@@ -266,6 +341,10 @@ QScrollBar::handle:horizontal {
     background: #363636;
     min-width: 24px;
     border-radius: 3px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background: #4f4f4f;
 }
 
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {

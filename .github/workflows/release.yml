@@ -1,0 +1,174 @@
+name: Build & Release AstroSlice (Windows + macOS M1)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build Windows EXE
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir `
+            --name "AstroSlice" `
+            --icon "assets\icon.ico" `
+            --add-data "assets;assets" `
+            --exclude-module PySide6.QtWebEngine `
+            --exclude-module PySide6.QtWebEngineCore `
+            --exclude-module PySide6.QtWebEngineWidgets `
+            --exclude-module PySide6.QtWebEngineQuick `
+            --exclude-module PySide6.QtQuick `
+            --exclude-module PySide6.QtQuickWidgets `
+            --exclude-module PySide6.QtQml `
+            --exclude-module PySide6.Qt3DCore `
+            --exclude-module PySide6.Qt3DRender `
+            --exclude-module PySide6.Qt3DInput `
+            --exclude-module PySide6.Qt3DLogic `
+            --exclude-module PySide6.Qt3DAnimation `
+            --exclude-module PySide6.Qt3DExtras `
+            --exclude-module PySide6.QtPdf `
+            --exclude-module PySide6.QtPdfWidgets `
+            --exclude-module PySide6.QtMultimedia `
+            --exclude-module PySide6.QtMultimediaWidgets `
+            --exclude-module PySide6.QtSql `
+            --exclude-module PySide6.QtCharts `
+            --exclude-module PySide6.QtGraphs `
+            --exclude-module PySide6.QtBluetooth `
+            --exclude-module PySide6.QtNfc `
+            --exclude-module PySide6.QtPositioning `
+            --exclude-module PySide6.QtSensors `
+            --exclude-module PySide6.QtSerialPort `
+            --exclude-module PySide6.QtTest `
+            --exclude-module PySide6.QtNetworkAuth `
+            main.py
+
+      - name: Package Windows ZIP
+        run: |
+          Compress-Archive -Path "dist\AstroSlice\*" -DestinationPath "dist\AstroSlice-Windows.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AstroSlice-Windows
+          path: dist/AstroSlice-Windows.zip
+
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (Apple Silicon arm64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip3 install -r requirements.txt pyinstaller
+
+      - name: Generate macOS .icns icon from assets/icon.png
+        run: |
+          mkdir -p AstroSlice.iconset
+          sips -z 16 16     assets/icon.png --out AstroSlice.iconset/icon_16x16.png
+          sips -z 32 32     assets/icon.png --out AstroSlice.iconset/icon_16x16@2x.png
+          sips -z 32 32     assets/icon.png --out AstroSlice.iconset/icon_32x32.png
+          sips -z 64 64     assets/icon.png --out AstroSlice.iconset/icon_32x32@2x.png
+          sips -z 128 128   assets/icon.png --out AstroSlice.iconset/icon_128x128.png
+          sips -z 256 256   assets/icon.png --out AstroSlice.iconset/icon_128x128@2x.png
+          sips -z 256 256   assets/icon.png --out AstroSlice.iconset/icon_256x256.png
+          iconutil -c icns AstroSlice.iconset -o assets/icon.icns
+          rm -rf AstroSlice.iconset
+
+      - name: Build macOS Apple Silicon .app
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir \
+            --name "AstroSlice" \
+            --icon "assets/icon.icns" \
+            --osx-bundle-identifier "com.vousmentendez.astroslice" \
+            --add-data "assets:assets" \
+            --exclude-module PySide6.QtWebEngine \
+            --exclude-module PySide6.QtWebEngineCore \
+            --exclude-module PySide6.QtWebEngineWidgets \
+            --exclude-module PySide6.QtWebEngineQuick \
+            --exclude-module PySide6.QtQuick \
+            --exclude-module PySide6.QtQuickWidgets \
+            --exclude-module PySide6.QtQml \
+            --exclude-module PySide6.Qt3DCore \
+            --exclude-module PySide6.Qt3DRender \
+            --exclude-module PySide6.Qt3DInput \
+            --exclude-module PySide6.Qt3DLogic \
+            --exclude-module PySide6.Qt3DAnimation \
+            --exclude-module PySide6.Qt3DExtras \
+            --exclude-module PySide6.QtPdf \
+            --exclude-module PySide6.QtPdfWidgets \
+            --exclude-module PySide6.QtMultimedia \
+            --exclude-module PySide6.QtMultimediaWidgets \
+            --exclude-module PySide6.QtSql \
+            --exclude-module PySide6.QtCharts \
+            --exclude-module PySide6.QtGraphs \
+            --exclude-module PySide6.QtBluetooth \
+            --exclude-module PySide6.QtNfc \
+            --exclude-module PySide6.QtPositioning \
+            --exclude-module PySide6.QtSensors \
+            --exclude-module PySide6.QtSerialPort \
+            --exclude-module PySide6.QtTest \
+            --exclude-module PySide6.QtNetworkAuth \
+            main.py
+
+      - name: Ad-hoc sign & package macOS ZIP
+        run: |
+          codesign --force --deep --sign - "dist/AstroSlice.app" || true
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent "AstroSlice.app" "AstroSlice-macOS-AppleSilicon.zip"
+
+      - name: Upload macOS Apple Silicon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AstroSlice-macOS-AppleSilicon
+          path: dist/AstroSlice-macOS-AppleSilicon.zip
+
+  publish-release:
+    needs: [build-windows, build-macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: AstroSlice-Windows
+          path: release-files
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: AstroSlice-macOS-AppleSilicon
+          path: release-files
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-files/AstroSlice-Windows.zip
+            release-files/AstroSlice-macOS-AppleSilicon.zip

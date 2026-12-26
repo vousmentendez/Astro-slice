@@ -11,6 +11,7 @@ env/
 
 # Local user watermark presets & runtime config
 config.json
+session.json
 
 # Packaging / build outputs
 build/

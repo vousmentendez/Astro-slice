@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication
 from astroslice.paths import resource_path
 from astroslice.theme import DARK_STYLESHEET
 from astroslice.ui.main_window import MainWindow
+from astroslice.ui.welcome_dialog import WelcomeLayoutDialog
 
 
 def main() -> int:
@@ -36,6 +37,12 @@ def main() -> int:
 
     window = MainWindow()
     window.show()
+
+    # Show startup layout picker (Slice vs Mosaic)
+    welcome = WelcomeLayoutDialog(window)
+    if welcome.exec():
+        window.set_initial_mode(welcome.chosen_mode)
+
     return app.exec()
 
 
