@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from PIL import Image
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 
+from .adjustments import ColorAdjustments, apply_adjustments_pil
 from .background import paint_canvas_background
 from .geometry import compute_diagonal_strips
 from .image_utils import load_original_pil, pil_to_qimage, qimage_to_pil
@@ -176,6 +177,8 @@ def export_diagonal_grid(
     fmt: str,
     jpeg_quality: int,
     carousel_splits: int = 1,
+    adjustments: Optional[ColorAdjustments] = None,
+    adjustments_by_path: Optional[Dict[str, ColorAdjustments]] = None,
 ) -> List[str]:
     """
     Renders the Diagonal Strip Grid directly from ORIGINAL high-res image files
@@ -217,6 +220,13 @@ def export_diagonal_grid(
 
         # Load ORIGINAL full-resolution image via Pillow
         pil_img = load_original_pil(img_meta.file_path)
+        eff_adj = (
+            adjustments_by_path.get(img_meta.file_path)
+            if adjustments_by_path is not None
+            else adjustments
+        )
+        if eff_adj is not None and not eff_adj.is_identity():
+            pil_img = apply_adjustments_pil(pil_img, eff_adj)
         src_qimg = pil_to_qimage(pil_img)
         nat_w = src_qimg.width()
         nat_h = src_qimg.height()
@@ -318,6 +328,8 @@ def save_pil_with_splits(
     fmt: str,
     jpeg_quality: int,
     carousel_splits: int = 1,
+    adjustments: Optional[ColorAdjustments] = None,
+    adjustments_by_path: Optional[Dict[str, ColorAdjustments]] = None,
 ) -> List[str]:
     """Saves `final_pil` either as 1 file or split cleanly into N Instagram Carousel slides."""
     splits = max(1, min(10, int(carousel_splits)))

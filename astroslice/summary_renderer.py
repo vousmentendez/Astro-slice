@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QTransform,
 )
 
+from .adjustments import ColorAdjustments, apply_adjustments_pil
 from .background import paint_canvas_background
 from .geometry import clamp
 from .i18n import tr
@@ -357,6 +358,8 @@ def export_summary(
     fmt: str,
     jpeg_quality: int,
     carousel_splits: int = 1,
+    adjustments: Optional[ColorAdjustments] = None,
+    adjustments_by_path: Optional[Dict[str, ColorAdjustments]] = None,
 ) -> List[str]:
     """Renders the Year-End Summary poster directly from ORIGINAL JPG/PNG/TIFF files."""
     from .exporter import save_pil_with_splits
@@ -367,7 +370,15 @@ def export_summary(
         if slot.image and os.path.isfile(slot.image.file_path):
             fp = slot.image.file_path
             if fp not in full_images:
-                full_images[fp] = pil_to_qimage(load_original_pil(fp))
+                pil = load_original_pil(fp)
+                eff_adj = (
+                    adjustments_by_path.get(fp)
+                    if adjustments_by_path is not None
+                    else adjustments
+                )
+                if eff_adj is not None and not eff_adj.is_identity():
+                    pil = apply_adjustments_pil(pil, eff_adj)
+                full_images[fp] = pil_to_qimage(pil)
 
     canvas = QImage(width, height, QImage.Format.Format_RGBA8888)
     canvas.fill(QColor(settings.background_color or "#000000"))

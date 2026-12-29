@@ -152,3 +152,54 @@ def make_divider() -> QFrame:
     line.setFrameShape(QFrame.Shape.HLine)
     line.setFrameShadow(QFrame.Shadow.Plain)
     return line
+
+
+class CollapsibleSection(QWidget):
+    """Minimalist collapsible accordion section with a clean ▾ / ▸ toggle header."""
+
+    def __init__(
+        self,
+        title: str,
+        content: QWidget,
+        expanded: bool = True,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._title = title
+        self._content = content
+        self._expanded = expanded
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        self._btn = QPushButton()
+        self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn.setStyleSheet(
+            "QPushButton { background-color: #191919; color: #d4d4d4; "
+            "border: 1px solid #2c2c2c; border-radius: 6px; padding: 6px 10px; "
+            "text-align: left; font-size: 11px; font-weight: 700; letter-spacing: 0.4px; }"
+            "QPushButton:hover { background-color: #242424; border-color: #4a4a4a; color: #ffffff; }"
+        )
+        self._btn.clicked.connect(self.toggle)
+        lay.addWidget(self._btn)
+        lay.addWidget(self._content)
+
+        self._apply_state()
+
+    def set_title(self, title: str) -> None:
+        self._title = title
+        self._apply_state()
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = expanded
+        self._apply_state()
+
+    def toggle(self) -> None:
+        self._expanded = not self._expanded
+        self._apply_state()
+
+    def _apply_state(self) -> None:
+        arrow = "▾" if self._expanded else "▸"
+        self._btn.setText(f"{arrow}  {self._title}")
+        self._content.setVisible(self._expanded)

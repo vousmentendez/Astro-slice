@@ -32,6 +32,7 @@ jobs:
             --name "AstroSlice" `
             --icon "assets\icon.ico" `
             --add-data "assets;assets" `
+            --collect-data "certifi" `
             --exclude-module PySide6.QtWebEngine `
             --exclude-module PySide6.QtWebEngineCore `
             --exclude-module PySide6.QtWebEngineWidgets `
@@ -107,6 +108,7 @@ jobs:
             --icon "assets/icon.icns" \
             --osx-bundle-identifier "com.vousmentendez.astroslice" \
             --add-data "assets:assets" \
+            --collect-data "certifi" \
             --exclude-module PySide6.QtWebEngine \
             --exclude-module PySide6.QtWebEngineCore \
             --exclude-module PySide6.QtWebEngineWidgets \

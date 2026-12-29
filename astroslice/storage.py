@@ -123,9 +123,9 @@ def load_mosaic_session() -> Tuple[MosaicSettings, List[MosaicItem]]:
         return MosaicSettings(), []
 
 
-def load_app_config() -> Tuple[WatermarkConfig, List[WatermarkPreset], str]:
+def load_app_config() -> Tuple[WatermarkConfig, List[WatermarkPreset], str, str]:
     if not CONFIG_FILE.exists():
-        return WatermarkConfig(), [], "en"
+        return WatermarkConfig(), [], "en", "dark"
 
     try:
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
@@ -139,18 +139,23 @@ def load_app_config() -> Tuple[WatermarkConfig, List[WatermarkPreset], str]:
         lang = str(raw.get("language", "en"))
         if lang not in ("en", "zh", "vi"):
             lang = "en"
-        return wm, presets, lang
+        theme = str(raw.get("theme", "dark"))
+        if theme not in ("dark", "gray", "light"):
+            theme = "dark"
+        return wm, presets, lang, theme
     except Exception:
-        return WatermarkConfig(), [], "en"
+        return WatermarkConfig(), [], "en", "dark"
 
 
 def save_app_config(
     watermark: WatermarkConfig,
     presets: List[WatermarkPreset],
     language: str = "en",
+    theme: str = "dark",
 ) -> bool:
     payload = {
         "language": language,
+        "theme": theme,
         "watermark": watermark.to_dict(),
         "presets": [p.to_dict() for p in presets],
     }

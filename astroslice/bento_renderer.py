@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import random
 from typing import Dict, List, Optional, Tuple
@@ -8,6 +9,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontMetricsF,
     QImage,
     QPainter,
     QPainterPath,
@@ -15,20 +17,29 @@ from PySide6.QtGui import (
     QPixmap,
 )
 
+from .adjustments import ColorAdjustments, apply_adjustments_pil
 from .background import paint_canvas_background
+from .geometry import clamp
+from .i18n import tr
 from .image_utils import load_original_pil, pil_to_qimage, qimage_to_pil
 from .models import BentoSettings, BentoSlot
 
-MAX_BENTO_SLOTS = 25
+MAX_BENTO_SLOTS = 500
 
 
-def create_default_bento_slots() -> List[BentoSlot]:
-    return [BentoSlot(slot_id=f"bento-{i + 1}") for i in range(MAX_BENTO_SLOTS)]
+def create_default_bento_slots(count: int = 36) -> List[BentoSlot]:
+    return [BentoSlot(slot_id=f"bento-{i + 1}") for i in range(count)]
+
+
+def ensure_bento_slots(slots: List[BentoSlot], needed: int) -> None:
+    target = min(MAX_BENTO_SLOTS, max(1, needed))
+    while len(slots) < target:
+        slots.append(BentoSlot(slot_id=f"bento-{len(slots) + 1}"))
 
 
 def active_bento_slot_count(settings: BentoSettings) -> int:
     if settings.style == "bento":
-        return max(2, min(12, int(settings.bento_count)))
+        return max(2, min(MAX_BENTO_SLOTS, int(settings.bento_count)))
     return max(1, min(MAX_BENTO_SLOTS, int(settings.rows) * int(settings.cols)))
 
 
@@ -92,8 +103,8 @@ def compute_bento_rects(
         return rects
 
     # Classic Equal Grid (rows x cols)
-    rows = max(1, min(5, int(settings.rows)))
-    cols = max(1, min(5, int(settings.cols)))
+    rows = max(1, min(20, int(settings.rows)))
+    cols = max(1, min(25, int(settings.cols)))
     cell_w = max(8.0, (inner.width() - gap * (cols - 1)) / float(cols))
     cell_h = max(8.0, (inner.height() - gap * (rows - 1)) / float(rows))
 
@@ -147,6 +158,7 @@ def render_bento_to_painter(
     ref = max(width, height) / 1920.0
     radius = max(0.0, settings.corner_radius * ref)
 
+    edge_tol = max(6.0, max(width, height) * 0.0055)
     for i, rect in enumerate(rects):
         if i >= len(slots):
             break
@@ -159,6 +171,7 @@ def render_bento_to_painter(
             clip_path.addRect(rect)
 
         qimg = images_by_path.get(slot.image.file_path) if slot.image else None
+        clearance: Optional[float] = None
 
         if qimg is not None and not qimg.isNull():
             painter.save()
@@ -179,6 +192,26 @@ def render_bento_to_painter(
                 painter.rotate(slot.rotation)
             painter.drawImage(QRectF(-draw_w / 2.0, -draw_h / 2.0, draw_w, draw_h), qimg)
             painter.restore()
+
+            if not is_export:
+                half_w = draw_w / 2.0
+                half_h = draw_h / 2.0
+                rad_a = math.radians(-slot.rotation)
+                cos_r, sin_r = math.cos(rad_a), math.sin(rad_a)
+                min_cl = 1e9
+                for px, py in (
+                    (rect.left(), rect.top()),
+                    (rect.right(), rect.top()),
+                    (rect.right(), rect.bottom()),
+                    (rect.left(), rect.bottom()),
+                ):
+                    dx, dy = px - cx, py - cy
+                    lx = dx * cos_r - dy * sin_r
+                    ly = dx * sin_r + dy * cos_r
+                    c_val = min(half_w - abs(lx), half_h - abs(ly))
+                    if c_val < min_cl:
+                        min_cl = c_val
+                clearance = min_cl
         elif not is_export:
             painter.fillPath(clip_path, QColor("#181818" if i % 2 == 0 else "#1d1d1d"))
             font = QFont("Segoe UI")
@@ -191,11 +224,45 @@ def render_bento_to_painter(
         if not is_export and hovered_drop_index == i:
             painter.fillPath(clip_path, QColor(255, 255, 255, 45))
 
-        if not is_export and selected_index == i:
-            pen = QPen(QColor("#ffffff"), max(2.5, max(width, height) * 0.0024))
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(clip_path)
+        if not is_export:
+            is_sel = selected_index == i
+            is_unfilled = clearance is not None and clearance < -1.5
+            is_touching = clearance is not None and -1.5 <= clearance <= edge_tol
+
+            if is_unfilled:
+                pen = QPen(QColor("#f59e0b"), max(3.0, max(width, height) * 0.0028), Qt.PenStyle.DashLine)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(clip_path)
+
+                badge_txt = tr("slice_unfilled_tip")
+                bf = QFont("Segoe UI")
+                bf.setPixelSize(max(11, round(min(width, height) * 0.015)))
+                bf.setBold(True)
+                fm = QFontMetricsF(bf)
+                bw = fm.horizontalAdvance(badge_txt) + 16.0
+                bh = fm.height() + 8.0
+                bx = clamp(rect.center().x() - bw / 2.0, 6.0, width - bw - 6.0)
+                by = clamp(rect.center().y() - bh / 2.0, 6.0, height - bh - 6.0)
+                pill_rect = QRectF(bx, by, bw, bh)
+                pp = QPainterPath()
+                pp.addRoundedRect(pill_rect, bh / 2.0, bh / 2.0)
+                painter.fillPath(pp, QColor(120, 53, 15, 225))
+                painter.setPen(QPen(QColor("#f59e0b"), 1.2))
+                painter.drawPath(pp)
+                painter.setFont(bf)
+                painter.setPen(QColor("#fef3c7"))
+                painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+            elif is_sel and is_touching:
+                pen = QPen(QColor("#38bdf8"), max(3.5, max(width, height) * 0.0032))
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(clip_path)
+            elif is_sel:
+                pen = QPen(QColor("#ffffff"), max(2.5, max(width, height) * 0.0024))
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(clip_path)
 
     # Preview-only Instagram Carousel Split guides
     if not is_export:
@@ -241,6 +308,8 @@ def export_bento(
     fmt: str,
     jpeg_quality: int,
     carousel_splits: int = 1,
+    adjustments: Optional[ColorAdjustments] = None,
+    adjustments_by_path: Optional[Dict[str, ColorAdjustments]] = None,
 ) -> List[str]:
     """Renders the Classic / Bento Grid directly from ORIGINAL high-res JPG/PNG/TIFF files."""
     from .exporter import save_pil_with_splits
@@ -251,7 +320,15 @@ def export_bento(
         if slot.image and os.path.isfile(slot.image.file_path):
             fp = slot.image.file_path
             if fp not in full_images:
-                full_images[fp] = pil_to_qimage(load_original_pil(fp))
+                pil = load_original_pil(fp)
+                eff_adj = (
+                    adjustments_by_path.get(fp)
+                    if adjustments_by_path is not None
+                    else adjustments
+                )
+                if eff_adj is not None and not eff_adj.is_identity():
+                    pil = apply_adjustments_pil(pil, eff_adj)
+                full_images[fp] = pil_to_qimage(pil)
 
     canvas = QImage(width, height, QImage.Format.Format_RGBA8888)
     canvas.fill(QColor(settings.background_color or "#0c0c0e"))

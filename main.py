@@ -36,12 +36,16 @@ def main() -> int:
         app.setWindowIcon(QIcon(str(icon_ico)))
 
     window = MainWindow()
-    window.show()
+    window.showMaximized()
 
-    # Show startup layout picker (Slice vs Mosaic)
+    # Show startup layout picker (5 core layouts + 3-language notice)
     welcome = WelcomeLayoutDialog(window)
     if welcome.exec():
+        if welcome.language_changed:
+            window.sync_language_from_i18n()
         window.set_initial_mode(welcome.chosen_mode)
+    elif welcome.language_changed:
+        window.sync_language_from_i18n()
 
     return app.exec()
 

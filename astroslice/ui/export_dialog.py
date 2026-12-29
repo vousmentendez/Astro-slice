@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QRectF, QThread, Signal
@@ -20,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..adjustments import ColorAdjustments
 from ..bento_renderer import active_bento_slot_count, export_bento
 from ..exporter import export_diagonal_grid, render_watermark_layer
 from ..geometry import (
@@ -43,6 +43,12 @@ from ..models import (
 )
 from ..mosaic_renderer import export_mosaic
 from ..summary_renderer import export_summary
+from ..wrapped_models import (
+    WrappedDeckSettings,
+    WrappedSlide,
+    get_wechat_strip_groups,
+)
+from ..wrapped_renderer import export_wrapped_deck, get_wrapped_aspect_ratio
 from .widgets import SliderRow, make_divider
 
 PRESET_LONG_EDGES = {
@@ -70,10 +76,14 @@ class _ExportWorker(QThread):
         summary_slots: List[SummarySlot],
         bento_settings: BentoSettings,
         bento_slots: List[BentoSlot],
+        wrapped_slides: List[WrappedSlide],
         watermark_layer: Optional[Tuple[QImage, QRectF]],
+        adjustments_by_path: Dict[str, ColorAdjustments],
         fmt: str,
         jpeg_quality: int,
         carousel_splits: int = 1,
+        wechat_stitch: bool = False,
+        strip_groups: Optional[List[List[WrappedSlide]]] = None,
     ) -> None:
         super().__init__()
         self._mode = mode
@@ -88,10 +98,14 @@ class _ExportWorker(QThread):
         self._summary_slots = summary_slots
         self._bento_settings = bento_settings
         self._bento_slots = bento_slots
+        self._wrapped_slides = wrapped_slides
         self._watermark_layer = watermark_layer
+        self._adjustments_by_path = adjustments_by_path
         self._fmt = fmt
         self._jpeg_quality = jpeg_quality
         self._carousel_splits = carousel_splits
+        self._wechat_stitch = wechat_stitch
+        self._strip_groups = strip_groups
 
     def run(self) -> None:
         try:
@@ -106,9 +120,8 @@ class _ExportWorker(QThread):
                     fmt=self._fmt,
                     jpeg_quality=self._jpeg_quality,
                     carousel_splits=self._carousel_splits,
+                    adjustments_by_path=self._adjustments_by_path,
                 )
-                self.finished_ok.emit("\n".join(saved))
-                return
             elif self._mode == "mosaic":
                 saved = export_mosaic(
                     output_path=self._output_path,
@@ -120,6 +133,7 @@ class _ExportWorker(QThread):
                     fmt=self._fmt,
                     jpeg_quality=self._jpeg_quality,
                     carousel_splits=self._carousel_splits,
+                    adjustments_by_path=self._adjustments_by_path,
                 )
             elif self._mode == "summary":
                 saved = export_summary(
@@ -132,6 +146,20 @@ class _ExportWorker(QThread):
                     fmt=self._fmt,
                     jpeg_quality=self._jpeg_quality,
                     carousel_splits=self._carousel_splits,
+                    adjustments_by_path=self._adjustments_by_path,
+                )
+            elif self._mode == "wrapped":
+                saved = export_wrapped_deck(
+                    output_path=self._output_path,
+                    slide_width=self._width,
+                    slide_height=self._height,
+                    slides=self._wrapped_slides,
+                    watermark_layer=self._watermark_layer,
+                    fmt=self._fmt,
+                    jpeg_quality=self._jpeg_quality,
+                    adjustments_by_path=self._adjustments_by_path,
+                    wechat_stitch=self._wechat_stitch,
+                    strip_groups=self._strip_groups,
                 )
             else:
                 saved = export_bento(
@@ -144,6 +172,7 @@ class _ExportWorker(QThread):
                     fmt=self._fmt,
                     jpeg_quality=self._jpeg_quality,
                     carousel_splits=self._carousel_splits,
+                    adjustments_by_path=self._adjustments_by_path,
                 )
             self.finished_ok.emit("\n".join(saved))
         except Exception as exc:
@@ -151,6 +180,15 @@ class _ExportWorker(QThread):
 
 
 class ExportDialog(QDialog):
+    """
+    Clean, focused Export Dialog:
+    - Output Resolution (2K / 4K / 8K / Custom WxH)
+    - File Format (PNG / JPG + Quality)
+    - Instagram Carousel Split (for Grid / Mosaic / Summary / Bento)
+    Watermark & WeChat vertical strips are configured directly in the main workspace
+    and applied automatically on export.
+    """
+
     def __init__(
         self,
         mode: str,
@@ -162,6 +200,9 @@ class ExportDialog(QDialog):
         summary_slots: List[SummarySlot],
         bento_settings: BentoSettings,
         bento_slots: List[BentoSlot],
+        wrapped_settings: WrappedDeckSettings,
+        wrapped_slides: List[WrappedSlide],
+        adjustments_by_path: Dict[str, ColorAdjustments],
         watermark: WatermarkConfig,
         logo_pixmap: Optional[QPixmap],
         parent: Optional[QWidget] = None,
@@ -169,7 +210,7 @@ class ExportDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("export_title"))
         self.setModal(True)
-        self.setFixedWidth(445)
+        self.setFixedWidth(440)
 
         self._mode = mode
         self._grid_settings = grid_settings
@@ -180,7 +221,10 @@ class ExportDialog(QDialog):
         self._summary_slots = summary_slots
         self._bento_settings = bento_settings
         self._bento_slots = bento_slots
-        self._watermark = watermark
+        self._wrapped_settings = wrapped_settings
+        self._wrapped_slides = wrapped_slides
+        self._adjustments_by_path = {k: v.copy() for k, v in adjustments_by_path.items()}
+        self._watermark = WatermarkConfig.from_dict(watermark.to_dict())
         self._logo_pixmap = logo_pixmap
         self._worker: Optional[_ExportWorker] = None
         self._syncing_dims = False
@@ -191,12 +235,15 @@ class ExportDialog(QDialog):
             aspect = get_summary_aspect_ratio(summary_settings)
         elif mode == "bento":
             aspect = get_bento_aspect_ratio(bento_settings)
+        elif mode == "wrapped":
+            aspect = get_wrapped_aspect_ratio(wrapped_settings)
         else:
             aspect = get_grid_aspect_ratio(grid_settings)
 
-        self._orig_w, self._orig_h = compute_dims_for_long_edge(3840, aspect)
+        default_edge = 2160 if mode == "wrapped" else 3840
+        self._orig_w, self._orig_h = compute_dims_for_long_edge(default_edge, aspect)
         self._aspect = self._orig_w / max(1, self._orig_h)
-        self._res_preset = "4k"
+        self._res_preset = "2k" if mode == "wrapped" else "4k"
         self._format = "jpeg"
 
         self._build_ui()
@@ -204,8 +251,8 @@ class ExportDialog(QDialog):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 18)
-        root.setSpacing(14)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(12)
 
         hdr = QVBoxLayout()
         hdr.setSpacing(2)
@@ -213,6 +260,7 @@ class ExportDialog(QDialog):
         t.setStyleSheet("font-size: 14px; font-weight: 600; color: #f5f5f5;")
         self._dims_lbl = QLabel("")
         self._dims_lbl.setProperty("role", "mono")
+        self._dims_lbl.setWordWrap(True)
         hdr.addWidget(t)
         hdr.addWidget(self._dims_lbl)
         root.addLayout(hdr)
@@ -226,14 +274,12 @@ class ExportDialog(QDialog):
         res_grid = QGridLayout()
         res_grid.setSpacing(6)
         self._res_btns: Dict[str, QPushButton] = {}
-
-        options: List[Tuple[str, str]] = [
+        options = [
             ("2k", "2K (2560px)"),
             ("4k", "4K UHD (3840px)"),
             ("8k", "8K Ultra (7680px)"),
             ("custom", tr("export_res_custom")),
         ]
-
         for idx, (pid, label) in enumerate(options):
             btn = QPushButton(label)
             btn.setCheckable(True)
@@ -252,16 +298,13 @@ class ExportDialog(QDialog):
         self._w_spin.setPrefix("W: ")
         self._w_spin.setValue(self._orig_w)
         self._w_spin.valueChanged.connect(self._on_custom_w_changed)
-
         self._lock_chk = QCheckBox(tr("export_lock_ratio"))
         self._lock_chk.setChecked(True)
-
         self._h_spin = QSpinBox()
         self._h_spin.setRange(100, 16000)
         self._h_spin.setPrefix("H: ")
         self._h_spin.setValue(self._orig_h)
         self._h_spin.valueChanged.connect(self._on_custom_h_changed)
-
         cb_lay.addWidget(self._w_spin, 1)
         cb_lay.addWidget(self._lock_chk)
         cb_lay.addWidget(self._h_spin, 1)
@@ -279,12 +322,10 @@ class ExportDialog(QDialog):
         self._btn_png = QPushButton(tr("export_fmt_png"))
         self._btn_png.setCheckable(True)
         self._btn_png.clicked.connect(lambda: self._select_format("png"))
-
         self._btn_jpg = QPushButton(tr("export_fmt_jpg"))
         self._btn_jpg.setCheckable(True)
         self._btn_jpg.setChecked(True)
         self._btn_jpg.clicked.connect(lambda: self._select_format("jpeg"))
-
         fmt_row.addWidget(self._btn_png)
         fmt_row.addWidget(self._btn_jpg)
         root.addLayout(fmt_row)
@@ -294,24 +335,25 @@ class ExportDialog(QDialog):
         )
         root.addWidget(self._quality_slider)
 
-        # Instagram Carousel Split selector for ALL 4 layouts
-        init_splits = {
-            "grid": self._grid_settings.carousel_splits,
-            "mosaic": self._mosaic_settings.carousel_splits,
-            "summary": self._summary_settings.carousel_splits,
-            "bento": self._bento_settings.carousel_splits,
-        }.get(self._mode, 1)
-        sp_row = QHBoxLayout()
-        sp_lbl = QLabel(tr("export_carousel_splits"))
-        sp_lbl.setStyleSheet("color: #a3a3a3;")
-        self._split_spin = QSpinBox()
-        self._split_spin.setRange(1, 10)
-        self._split_spin.setValue(max(1, min(10, int(init_splits))))
-        self._split_spin.valueChanged.connect(lambda _: self._update_dim_summary())
-        sp_row.addWidget(sp_lbl)
-        sp_row.addStretch()
-        sp_row.addWidget(self._split_spin)
-        root.addLayout(sp_row)
+        self._split_spin: Optional[QSpinBox] = None
+        if self._mode != "wrapped":
+            init_splits = {
+                "grid": self._grid_settings.carousel_splits,
+                "mosaic": self._mosaic_settings.carousel_splits,
+                "summary": self._summary_settings.carousel_splits,
+                "bento": self._bento_settings.carousel_splits,
+            }.get(self._mode, 1)
+            sp_row = QHBoxLayout()
+            sp_lbl = QLabel(tr("export_carousel_splits"))
+            sp_lbl.setStyleSheet("color: #a3a3a3;")
+            self._split_spin = QSpinBox()
+            self._split_spin.setRange(1, 10)
+            self._split_spin.setValue(max(1, min(10, int(init_splits))))
+            self._split_spin.valueChanged.connect(lambda _: self._update_dim_summary())
+            sp_row.addWidget(sp_lbl)
+            sp_row.addStretch()
+            sp_row.addWidget(self._split_spin)
+            root.addLayout(sp_row)
 
         self._progress = QProgressBar()
         self._progress.setRange(0, 0)
@@ -363,8 +405,6 @@ class ExportDialog(QDialog):
         self._update_dim_summary()
 
     def _target_dims(self) -> Tuple[int, int]:
-        if self._res_preset == "original":
-            return self._orig_w, self._orig_h
         if self._res_preset == "custom":
             return self._w_spin.value(), self._h_spin.value()
         long_edge = PRESET_LONG_EDGES.get(self._res_preset, 3840)
@@ -373,6 +413,25 @@ class ExportDialog(QDialog):
     def _update_dim_summary(self) -> None:
         w, h = self._target_dims()
         mp = (w * h) / 1_000_000.0
+        if self._mode == "wrapped":
+            if self._wrapped_settings.wechat_stitch:
+                groups = get_wechat_strip_groups(
+                    self._wrapped_slides, self._wrapped_settings.wechat_strip_count
+                )
+                counts_str = " + ".join(str(len(g)) for g in groups) if groups else "0"
+                self._dims_lbl.setText(
+                    tr(
+                        "export_wechat_multi_summary",
+                        strips=len(groups),
+                        counts=counts_str,
+                        w=w,
+                    )
+                )
+            else:
+                total = len(self._wrapped_slides)
+                self._dims_lbl.setText(f"{total} slides · {w} × {h} px ({mp:.1f} MP each)")
+            return
+
         splits = self._split_spin.value() if self._split_spin is not None else 1
         if splits > 1:
             sw = round(w / float(splits))
@@ -391,6 +450,14 @@ class ExportDialog(QDialog):
         elif self._mode == "bento":
             n_tiles = active_bento_slot_count(self._bento_settings)
             default_name = f"astroslice-bento-{n_tiles}tiles.{ext}"
+        elif self._mode == "wrapped":
+            if self._wrapped_settings.wechat_stitch:
+                groups = get_wechat_strip_groups(
+                    self._wrapped_slides, self._wrapped_settings.wechat_strip_count
+                )
+                default_name = f"astroslice-wechat-{len(groups)}strips.{ext}"
+            else:
+                default_name = f"astroslice-wrapped-{len(self._wrapped_slides)}slides.{ext}"
         else:
             default_name = f"astroslice-collage-{self._grid_settings.strip_count}strips.{ext}"
 
@@ -405,12 +472,14 @@ class ExportDialog(QDialog):
 
         w, h = self._target_dims()
 
-        logo_qimg = (
-            self._logo_pixmap.toImage()
-            if self._logo_pixmap is not None and not self._logo_pixmap.isNull()
-            else None
-        )
-        wm_layer = render_watermark_layer(w, h, self._watermark, logo_qimg)
+        wm_layer = None
+        if self._watermark.enabled:
+            logo_qimg = (
+                self._logo_pixmap.toImage()
+                if self._logo_pixmap is not None and not self._logo_pixmap.isNull()
+                else None
+            )
+            wm_layer = render_watermark_layer(w, h, self._watermark, logo_qimg)
 
         self._export_btn.setEnabled(False)
         self._cancel_btn.setEnabled(False)
@@ -418,6 +487,15 @@ class ExportDialog(QDialog):
         self._progress.setVisible(True)
 
         splits = self._split_spin.value() if self._split_spin is not None else 1
+        wc_on = self._mode == "wrapped" and self._wrapped_settings.wechat_stitch
+        strip_groups = (
+            get_wechat_strip_groups(
+                self._wrapped_slides, self._wrapped_settings.wechat_strip_count
+            )
+            if wc_on
+            else None
+        )
+
         self._worker = _ExportWorker(
             mode=self._mode,
             output_path=out_path,
@@ -431,10 +509,14 @@ class ExportDialog(QDialog):
             summary_slots=self._summary_slots,
             bento_settings=self._bento_settings,
             bento_slots=self._bento_slots,
+            wrapped_slides=self._wrapped_slides,
             watermark_layer=wm_layer,
+            adjustments_by_path=self._adjustments_by_path,
             fmt=self._format,
             jpeg_quality=round(self._quality_slider.value()),
             carousel_splits=splits,
+            wechat_stitch=wc_on,
+            strip_groups=strip_groups,
         )
         self._worker.finished_ok.connect(self._on_export_done)
         self._worker.failed.connect(self._on_export_failed)

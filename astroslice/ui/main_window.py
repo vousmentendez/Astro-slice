@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import copy
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from PIL import Image
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QIcon, QImage, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -25,7 +26,12 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
-from ..bento_renderer import active_bento_slot_count, create_default_bento_slots
+from ..adjustments import ColorAdjustments, apply_adjustments_pil, apply_adjustments_qimage
+from ..bento_renderer import (
+    active_bento_slot_count,
+    create_default_bento_slots,
+    ensure_bento_slots,
+)
 from ..geometry import clamp, get_mosaic_logical_dimensions
 from ..i18n import SUPPORTED_LANGUAGES, get_language, get_language_badge, set_language, tr
 from ..image_utils import load_image_with_preview, load_logo_pixmap, load_original_pil
@@ -56,7 +62,16 @@ from ..storage import (
     save_mosaic_session,
 )
 from ..summary_renderer import create_default_summary_slots
+from ..theme import get_canvas_bg_hex, get_theme_stylesheet, normalize_theme
 from ..updater import UpdateCheckerThread
+from ..wrapped_models import (
+    WrappedDeckSettings,
+    WrappedSlide,
+    create_default_wrapped_deck,
+    create_slide_from_preset,
+    get_wechat_strip_entries,
+    retranslate_wrapped_slides,
+)
 from .bento_canvas import BentoCanvasView
 from .export_dialog import ExportDialog
 from .lasso_dialog import LassoMaskDialog
@@ -65,6 +80,10 @@ from .mosaic_canvas import MosaicCanvasView
 from .right_sidebar import RightSidebar
 from .strip_canvas import StripCanvasView
 from .summary_canvas import SummaryCanvasView
+from .welcome_dialog import render_layout_icon
+from .wrapped_canvas import WrappedCanvasView
+from .wrapped_mode_dialog import WrappedModeDialog
+from .wrapped_preset_dialog import WrappedPresetPickerDialog
 
 MAX_STRIPS = 15
 
@@ -75,9 +94,10 @@ class MainWindow(QMainWindow):
         self.resize(1420, 880)
         self.setMinimumSize(1060, 680)
 
-        # Load config & language (defaults to English 'en')
-        self._watermark, self._presets, saved_lang = load_app_config()
+        # Load config, language & UI theme (defaults to English 'en', 'dark')
+        self._watermark, self._presets, saved_lang, saved_theme = load_app_config()
         set_language(saved_lang)
+        self._ui_theme: str = normalize_theme(saved_theme)
         self._logo_pixmap: Optional[QPixmap] = load_logo_pixmap(self._watermark.logo_path)
 
         # App Icon
@@ -89,12 +109,15 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_png)))
 
         # Core Application State
-        self._mode: str = "grid"  # 'grid' | 'mosaic' | 'summary' | 'bento'
+        self._mode: str = "grid"  # 'grid' | 'mosaic' | 'summary' | 'bento' | 'wrapped'
         self._grid_settings = GridSettings()
         self._strips: List[StripItem] = [
             StripItem(strip_id=f"strip-{i + 1}") for i in range(MAX_STRIPS)
         ]
+        self._raw_pixmaps: Dict[str, QPixmap] = {}
         self._pixmaps: Dict[str, QPixmap] = {}
+        self._adjustments_by_path: Dict[str, ColorAdjustments] = {}
+        self._selected_wrapped_card_idx: int = -1
         self._selected_strip_idx: Optional[int] = 0
 
         # Nebula Mosaic State (auto-restored from session.json so user never re-lassos!)
@@ -126,10 +149,21 @@ class MainWindow(QMainWindow):
         self._mosaic_redraw_timer.setInterval(45)
         self._mosaic_redraw_timer.timeout.connect(self._redraw_mosaic_canvas_only)
 
+        self._adjust_timer = QTimer(self)
+        self._adjust_timer.setSingleShot(True)
+        self._adjust_timer.setInterval(55)
+        self._adjust_timer.timeout.connect(self._apply_adjustments_to_previews)
+
+        self._wrapped_redraw_timer = QTimer(self)
+        self._wrapped_redraw_timer.setSingleShot(True)
+        self._wrapped_redraw_timer.setInterval(35)
+        self._wrapped_redraw_timer.timeout.connect(self._redraw_wrapped_canvas_only)
+
         # Hydrate preview pixmaps & cutouts for restored session items
         for it in self._mosaic_items:
             try:
                 _m, pix = load_image_with_preview(it.image.file_path)
+                self._raw_pixmaps[it.image.file_path] = pix
                 self._pixmaps[it.image.file_path] = pix
                 self._rebuild_mosaic_cutout(it)
             except Exception:
@@ -146,6 +180,14 @@ class MainWindow(QMainWindow):
         self._bento_settings = BentoSettings()
         self._bento_slots: List[BentoSlot] = create_default_bento_slots()
         self._selected_bento_idx: Optional[int] = 0
+
+        # Astro Wrapped Multi-Slide Deck State
+        self._wrapped_settings = WrappedDeckSettings()
+        self._wrapped_slides: List[WrappedSlide] = create_default_wrapped_deck(
+            self._wrapped_settings.global_kicker
+        )
+        self._selected_wrapped_idx: int = 0
+        self._wrapped_mode_prompted: bool = False
         self._last_zoom_pct: int = 100
 
         # Update info
@@ -153,6 +195,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        self._apply_ui_theme(self._ui_theme, save=False)
         self._retranslate_all()
         self._sync_all_views()
 
@@ -200,7 +243,7 @@ class MainWindow(QMainWindow):
                 "border-radius: 6px; font-size: 11px;"
             )
         brand_name = QLabel("AstroSlice")
-        brand_name.setStyleSheet("font-size: 14px; font-weight: 600; color: #f0f0f0;")
+        brand_name.setStyleSheet("font-size: 14px; font-weight: 600;")
         tb.addWidget(logo_lbl)
         tb.addWidget(brand_name)
 
@@ -232,6 +275,18 @@ class MainWindow(QMainWindow):
         self._btn_mode_summary.setCheckable(True)
         self._btn_mode_bento = QPushButton()
         self._btn_mode_bento.setCheckable(True)
+        self._btn_mode_wrapped = QPushButton()
+        self._btn_mode_wrapped.setCheckable(True)
+
+        for m_key, m_btn in (
+            ("grid", self._btn_mode_grid),
+            ("mosaic", self._btn_mode_mosaic),
+            ("summary", self._btn_mode_summary),
+            ("bento", self._btn_mode_bento),
+            ("wrapped", self._btn_mode_wrapped),
+        ):
+            m_btn.setIcon(QIcon(render_layout_icon(m_key, 24, 16)))
+            m_btn.setIconSize(QSize(22, 15))
 
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
@@ -239,11 +294,13 @@ class MainWindow(QMainWindow):
         self._mode_group.addButton(self._btn_mode_mosaic, 1)
         self._mode_group.addButton(self._btn_mode_summary, 2)
         self._mode_group.addButton(self._btn_mode_bento, 3)
+        self._mode_group.addButton(self._btn_mode_wrapped, 4)
 
         mw_lay.addWidget(self._btn_mode_grid)
         mw_lay.addWidget(self._btn_mode_mosaic)
         mw_lay.addWidget(self._btn_mode_summary)
         mw_lay.addWidget(self._btn_mode_bento)
+        mw_lay.addWidget(self._btn_mode_wrapped)
         tb.addWidget(mode_wrap)
 
         tb.addStretch()
@@ -272,22 +329,24 @@ class MainWindow(QMainWindow):
         zw_lay.addWidget(self._zoom_in_btn)
         tb.addWidget(zoom_wrap)
 
+        # Theme Switcher Button (Dark / Neutral Gray / Light)
+        self._theme_btn = QPushButton()
+        self._theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._theme_menu = QMenu(self)
+        self._theme_actions: Dict[str, QAction] = {}
+        for t_code in ("dark", "gray", "light"):
+            act = QAction(t_code, self)
+            act.setCheckable(True)
+            act.triggered.connect(lambda checked=False, tc=t_code: self._apply_ui_theme(tc, save=True))
+            self._theme_menu.addAction(act)
+            self._theme_actions[t_code] = act
+        self._theme_btn.setMenu(self._theme_menu)
+        tb.addWidget(self._theme_btn)
+
         # Language Switcher Button
         self._lang_btn = QPushButton()
         self._lang_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._lang_btn.setStyleSheet(
-            "QPushButton { background-color: #202020; color: #ececec; "
-            "border: 1px solid #3a3a3a; border-radius: 6px; "
-            "padding: 5px 10px; font-weight: 600; font-size: 12px; }"
-            "QPushButton:hover { background-color: #2c2c2c; border-color: #606060; }"
-        )
         self._lang_menu = QMenu(self)
-        self._lang_menu.setStyleSheet(
-            "QMenu { background-color: #1e1e1e; color: #e5e5e5; "
-            "border: 1px solid #3a3a3a; padding: 4px; }"
-            "QMenu::item { padding: 6px 18px; border-radius: 4px; }"
-            "QMenu::item:selected { background-color: #333333; color: #ffffff; }"
-        )
         self._lang_actions: Dict[str, QAction] = {}
         for code, display_name, _badge in SUPPORTED_LANGUAGES:
             act = QAction(display_name, self)
@@ -329,10 +388,12 @@ class MainWindow(QMainWindow):
         self._mosaic_canvas = MosaicCanvasView()
         self._summary_canvas = SummaryCanvasView()
         self._bento_canvas = BentoCanvasView()
+        self._wrapped_canvas = WrappedCanvasView()
         self._canvas_stack.addWidget(self._strip_canvas)
         self._canvas_stack.addWidget(self._mosaic_canvas)
         self._canvas_stack.addWidget(self._summary_canvas)
         self._canvas_stack.addWidget(self._bento_canvas)
+        self._canvas_stack.addWidget(self._wrapped_canvas)
         center_col.addWidget(self._canvas_stack, 1)
 
         # Bottom Context Bar
@@ -468,6 +529,35 @@ class MainWindow(QMainWindow):
         bh_lay.addStretch()
         self._bottom_stack.addWidget(bento_hud)
 
+        # Bottom page 4: Astro Wrapped Slide Navigation HUD
+        wrapped_hud = QWidget()
+        wh_lay = QHBoxLayout(wrapped_hud)
+        wh_lay.setContentsMargins(0, 0, 0, 0)
+        wh_lay.setSpacing(6)
+        wh_lay.addStretch()
+
+        self._hud_wrap_prev_btn = QPushButton("←")
+        self._hud_wrap_prev_btn.setProperty("role", "icon")
+        self._hud_wrap_prev_btn.setFixedSize(28, 26)
+        self._hud_wrap_lbl = QLabel("Slide 1 / 4")
+        self._hud_wrap_lbl.setProperty("role", "mono")
+        self._hud_wrap_lbl.setStyleSheet(
+            "background-color: #242424; padding: 3px 10px; border-radius: 5px; color: #e5e5e5;"
+        )
+        self._hud_wrap_next_btn = QPushButton("→")
+        self._hud_wrap_next_btn.setProperty("role", "icon")
+        self._hud_wrap_next_btn.setFixedSize(28, 26)
+        self._hud_wrap_photo_btn = QPushButton()
+        self._hud_wrap_reset_btn = QPushButton()
+
+        wh_lay.addWidget(self._hud_wrap_prev_btn)
+        wh_lay.addWidget(self._hud_wrap_lbl)
+        wh_lay.addWidget(self._hud_wrap_next_btn)
+        wh_lay.addWidget(self._hud_wrap_photo_btn)
+        wh_lay.addWidget(self._hud_wrap_reset_btn)
+        wh_lay.addStretch()
+        self._bottom_stack.addWidget(wrapped_hud)
+
         center_col.addWidget(self._bottom_bar)
         body.addLayout(center_col, 1)
 
@@ -517,6 +607,18 @@ class MainWindow(QMainWindow):
         self._bento_canvas.watermark_moved.connect(self._on_watermark_dragged)
         self._bento_canvas.zoom_scale_changed.connect(self._on_zoom_scale_updated)
 
+        # WrappedCanvas
+        self._wrapped_canvas.files_dropped.connect(self._on_files_dropped_on_wrapped)
+        self._wrapped_canvas.photo_double_clicked.connect(
+            lambda cidx: self._pick_wrapped_photo(self._selected_wrapped_idx, cidx)
+        )
+        self._wrapped_canvas.slide_clicked_in_strip.connect(self._on_wrapped_slide_selected)
+        self._wrapped_canvas.add_slide_clicked_in_strip.connect(self._prompt_add_wrapped_slide)
+        self._wrapped_canvas.photo_transformed.connect(self._on_canvas_wrapped_transform)
+        self._wrapped_canvas.loupe_moved.connect(self._on_canvas_wrapped_loupe_moved)
+        self._wrapped_canvas.card_clicked.connect(self._on_wrapped_card_clicked)
+        self._wrapped_canvas.zoom_scale_changed.connect(self._on_zoom_scale_updated)
+
         # LeftSidebar
         self._left_sidebar.grid_settings_changed.connect(self._on_grid_settings_changed)
         self._left_sidebar.strip_selected.connect(self._on_strip_selected)
@@ -551,13 +653,29 @@ class MainWindow(QMainWindow):
         self._left_sidebar.bento_slots_swapped.connect(self._swap_bento_slots)
         self._left_sidebar.bento_slot_cleared.connect(self._clear_bento_slot)
 
-        # RightSidebar & WatermarkPanel
+        wp = self._left_sidebar.wrapped_page
+        wp.deck_settings_changed.connect(self._on_wrapped_deck_changed)
+        wp.strip_selected.connect(self._on_wechat_strip_selected)
+        wp.strip_added.connect(self._add_wechat_strip)
+        wp.strip_deleted.connect(self._delete_wechat_strip)
+        wp.slide_selected.connect(self._on_wrapped_slide_selected)
+        wp.slide_added_from_preset.connect(self._add_wrapped_slide_preset)
+        wp.slide_duplicated.connect(self._duplicate_wrapped_slide)
+        wp.slides_swapped.connect(self._swap_wrapped_slides)
+        wp.slide_deleted.connect(self._delete_wrapped_slide)
+        wp.slide_edited.connect(self._on_wrapped_slide_edited)
+        wp.slide_photo_upload_requested.connect(self._pick_wrapped_photo)
+        wp.card_gear_upload_requested.connect(self._pick_wrapped_gear_png)
+        wp.wall_photos_upload_requested.connect(self._pick_wrapped_wall_photos)
+
+        # RightSidebar & QuickAdjustPanel
         self._right_sidebar.strip_transform_edited.connect(self._on_sidebar_strip_transform)
         self._right_sidebar.strip_reset_requested.connect(self._reset_strip)
         self._right_sidebar.mosaic_item_edited.connect(self._on_sidebar_mosaic_edit)
         self._right_sidebar.mosaic_lasso_requested.connect(self._open_lasso_dialog)
         self._right_sidebar.mosaic_hero_requested.connect(self._set_mosaic_hero)
         self._right_sidebar.mosaic_layer_moved.connect(self._move_mosaic_layer)
+        self._right_sidebar.adjust_panel.adjustments_changed.connect(self._on_adjustments_changed)
 
         wm = self._right_sidebar.watermark_panel
         wm.config_changed.connect(self._on_watermark_changed)
@@ -644,10 +762,56 @@ class MainWindow(QMainWindow):
             lambda: self._clear_bento_slot(self._selected_bento_idx or 0)
         )
 
-    # --- Localization ---
+        self._hud_wrap_prev_btn.clicked.connect(self._on_hud_wrap_prev)
+        self._hud_wrap_next_btn.clicked.connect(self._on_hud_wrap_next)
+        self._hud_wrap_photo_btn.clicked.connect(
+            lambda: self._pick_wrapped_photo(self._selected_wrapped_idx, -1)
+        )
+        self._hud_wrap_reset_btn.clicked.connect(self._reset_wrapped_slide_photo)
+
+    # --- Theme & Localization ---
+    def _apply_ui_theme(self, theme_name: str, save: bool = True) -> None:
+        self._ui_theme = normalize_theme(theme_name)
+        from PySide6.QtGui import QBrush
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(get_theme_stylesheet(self._ui_theme))
+
+        canvas_brush = QBrush(QColor(get_canvas_bg_hex(self._ui_theme)))
+        for view in (
+            self._strip_canvas,
+            self._mosaic_canvas,
+            self._summary_canvas,
+            self._bento_canvas,
+            self._wrapped_canvas,
+        ):
+            view.setBackgroundBrush(canvas_brush)
+
+        self._update_theme_btn_labels()
+        if save:
+            save_app_config(self._watermark, self._presets, get_language(), self._ui_theme)
+
+    def _update_theme_btn_labels(self) -> None:
+        key_map = {"dark": "theme_dark", "gray": "theme_gray", "light": "theme_light"}
+        icon_map = {"dark": "☾", "gray": "◐", "light": "☀"}
+        self._theme_btn.setText(f"{icon_map[self._ui_theme]} {tr(key_map[self._ui_theme])}")
+        self._theme_btn.setToolTip(tr("theme_tip"))
+        for tc, act in self._theme_actions.items():
+            act.setText(tr(key_map[tc]))
+            act.setChecked(tc == self._ui_theme)
+
+    def sync_language_from_i18n(self) -> None:
+        retranslate_wrapped_slides(self._wrapped_slides, get_language())
+        save_app_config(self._watermark, self._presets, get_language(), self._ui_theme)
+        self._retranslate_all()
+        self._sync_all_views()
+
     def _switch_language(self, lang_code: str) -> None:
         set_language(lang_code)
-        save_app_config(self._watermark, self._presets, get_language())
+        retranslate_wrapped_slides(self._wrapped_slides, lang_code)
+        save_app_config(self._watermark, self._presets, get_language(), self._ui_theme)
         self._retranslate_all()
         self._sync_all_views()
 
@@ -661,6 +825,7 @@ class MainWindow(QMainWindow):
         self._btn_mode_mosaic.setText(tr("mode_mosaic"))
         self._btn_mode_summary.setText(tr("mode_summary"))
         self._btn_mode_bento.setText(tr("mode_bento"))
+        self._btn_mode_wrapped.setText(tr("mode_wrapped"))
         self._zoom_in_btn.setToolTip(tr("zoom_in_tip"))
         self._zoom_out_btn.setToolTip(tr("zoom_out_tip"))
         self._zoom_fit_btn.setToolTip(tr("zoom_fit_tip"))
@@ -671,6 +836,7 @@ class MainWindow(QMainWindow):
         self._lang_btn.setToolTip(tr("lang_tip"))
         for code, act in self._lang_actions.items():
             act.setChecked(code == lang)
+        self._update_theme_btn_labels()
 
         if self._update_info is not None:
             self._update_btn.setText(tr("update_badge", ver=self._update_info[0]))
@@ -697,6 +863,9 @@ class MainWindow(QMainWindow):
         self._hud_bento_shuffle_btn.setText(tr("bento_shuffle"))
         self._hud_bento_reset_btn.setText(tr("reset_btn"))
         self._hud_bento_clear_btn.setText(tr("hud_clear_img"))
+
+        self._hud_wrap_photo_btn.setText(tr("hud_choose_img"))
+        self._hud_wrap_reset_btn.setText(tr("reset_btn"))
 
         self._left_sidebar.retranslate_ui()
         self._right_sidebar.retranslate_ui()
@@ -749,7 +918,9 @@ class MainWindow(QMainWindow):
 
     # --- State Synchronization ---
     def _sync_all_views(self) -> None:
-        mode_idx = {"grid": 0, "mosaic": 1, "summary": 2, "bento": 3}.get(self._mode, 0)
+        mode_idx = {"grid": 0, "mosaic": 1, "summary": 2, "bento": 3, "wrapped": 4}.get(
+            self._mode, 0
+        )
         self._canvas_stack.setCurrentIndex(mode_idx)
         self._bottom_stack.setCurrentIndex(mode_idx)
         self._left_sidebar.set_mode(self._mode)
@@ -768,6 +939,7 @@ class MainWindow(QMainWindow):
             self._selected_summary_idx = self._summary_settings.slot_count - 1
 
         bento_n = active_bento_slot_count(self._bento_settings)
+        ensure_bento_slots(self._bento_slots, bento_n)
         if self._selected_bento_idx is not None and self._selected_bento_idx >= bento_n:
             self._selected_bento_idx = bento_n - 1
 
@@ -803,12 +975,18 @@ class MainWindow(QMainWindow):
                 self._pixmaps,
                 self._selected_summary_idx,
             )
-        else:
+        elif self._mode == "bento":
             self._left_sidebar.set_bento_state(
                 self._bento_settings,
                 self._bento_slots,
                 self._pixmaps,
                 self._selected_bento_idx,
+            )
+        else:
+            self._left_sidebar.wrapped_page.set_state(
+                self._wrapped_settings,
+                self._wrapped_slides,
+                self._selected_wrapped_idx,
             )
 
         active_strip = (
@@ -850,6 +1028,9 @@ class MainWindow(QMainWindow):
         self._right_sidebar.set_selected_mosaic(
             self._selected_mosaic_idx, active_mosaic, len(self._mosaic_items), is_sel_hero
         )
+        act_fp, act_name = self._active_selected_photo_info()
+        act_adj = self._adjustments_by_path.get(act_fp, ColorAdjustments()) if act_fp else ColorAdjustments()
+        self._right_sidebar.set_adjustments_state(act_adj, act_name)
         self._right_sidebar.set_watermark_state(self._watermark, self._presets)
 
         if self._mode == "grid":
@@ -872,7 +1053,7 @@ class MainWindow(QMainWindow):
                 self._watermark,
                 self._logo_pixmap,
             )
-        else:
+        elif self._mode == "bento":
             self._bento_canvas.set_state(
                 self._bento_settings,
                 self._bento_slots,
@@ -881,6 +1062,8 @@ class MainWindow(QMainWindow):
                 self._watermark,
                 self._logo_pixmap,
             )
+        else:
+            self._redraw_wrapped_canvas_only()
 
         self._sync_bottom_hud(active_strip, active_mosaic, active_summary, active_bento)
 
@@ -895,8 +1078,10 @@ class MainWindow(QMainWindow):
                 s.image is not None
                 for s in self._summary_slots[: self._summary_settings.slot_count]
             )
-        else:
+        elif self._mode == "bento":
             can_export = any(s.image is not None for s in self._bento_slots[:bento_n])
+        else:
+            can_export = len(self._wrapped_slides) > 0
         self._export_btn.setEnabled(can_export)
 
     def _sync_bottom_hud(
@@ -976,8 +1161,32 @@ class MainWindow(QMainWindow):
         self._hud_bento_reset_btn.setEnabled(has_b_img)
         self._hud_bento_clear_btn.setEnabled(has_b_img)
 
+        # Wrapped HUD
+        if self._wrapped_settings.wechat_stitch:
+            entries = get_wechat_strip_entries(
+                self._wrapped_slides, self._wrapped_settings.active_strip_idx
+            )
+            n_e = len(entries)
+            local_pos = next(
+                (i for i, (gi, _s) in enumerate(entries) if gi == self._selected_wrapped_idx),
+                0,
+            )
+            s_cur = self._wrapped_settings.active_strip_idx + 1
+            s_tot = max(1, self._wrapped_settings.wechat_strip_count)
+            self._hud_wrap_lbl.setText(
+                f"#{s_cur}/{s_tot} · {local_pos + 1 if n_e else 0}/{n_e}"
+            )
+            self._hud_wrap_prev_btn.setEnabled(s_cur > 1)
+            self._hud_wrap_next_btn.setEnabled(s_cur < s_tot)
+        else:
+            n_w = len(self._wrapped_slides)
+            w_idx = max(0, min(n_w - 1, self._selected_wrapped_idx)) if n_w else 0
+            self._hud_wrap_lbl.setText(f"{w_idx + 1} / {n_w}")
+            self._hud_wrap_prev_btn.setEnabled(w_idx > 0)
+            self._hud_wrap_next_btn.setEnabled(w_idx < n_w - 1)
+
     def set_initial_mode(self, mode: str) -> None:
-        idx = {"grid": 0, "mosaic": 1, "summary": 2, "bento": 3}.get(mode, 0)
+        idx = {"grid": 0, "mosaic": 1, "summary": 2, "bento": 3, "wrapped": 4}.get(mode, 0)
         self._mode_group.blockSignals(True)
         btn = self._mode_group.button(idx)
         if btn is not None:
@@ -987,7 +1196,12 @@ class MainWindow(QMainWindow):
 
     # --- Mode & Zoom Handlers ---
     def _on_mode_switched(self, idx: int) -> None:
-        self._mode = ("grid", "mosaic", "summary", "bento")[idx]
+        self._mode = ("grid", "mosaic", "summary", "bento", "wrapped")[idx]
+        if self._mode == "wrapped" and not self._wrapped_mode_prompted and self.isVisible():
+            self._wrapped_mode_prompted = True
+            mdlg = WrappedModeDialog(self)
+            if mdlg.exec():
+                self._wrapped_settings.wechat_stitch = mdlg.wechat_mode
         self._sync_all_views()
         self._on_zoom_fit()
 
@@ -998,7 +1212,9 @@ class MainWindow(QMainWindow):
             return self._mosaic_canvas
         if self._mode == "summary":
             return self._summary_canvas
-        return self._bento_canvas
+        if self._mode == "bento":
+            return self._bento_canvas
+        return self._wrapped_canvas
 
     def _on_zoom_in(self) -> None:
         self._active_canvas().zoom_in()
@@ -1090,10 +1306,83 @@ class MainWindow(QMainWindow):
                 self._logo_pixmap,
             )
 
+    def _active_selected_photo_info(self) -> tuple[str, str]:
+        """Returns (file_path, display_name) for the SINGLE currently selected photo across all 5 modes."""
+        if self._mode == "grid":
+            if self._selected_strip_idx is not None and 0 <= self._selected_strip_idx < len(self._strips):
+                im = self._strips[self._selected_strip_idx].image
+                if im is not None:
+                    return im.file_path, im.name
+        elif self._mode == "mosaic":
+            if self._selected_mosaic_idx is not None and 0 <= self._selected_mosaic_idx < len(self._mosaic_items):
+                it = self._mosaic_items[self._selected_mosaic_idx]
+                return it.image.file_path, it.label or it.image.name
+        elif self._mode == "summary":
+            if self._selected_summary_idx is not None and 0 <= self._selected_summary_idx < len(self._summary_slots):
+                im = self._summary_slots[self._selected_summary_idx].image
+                if im is not None:
+                    return im.file_path, im.name
+        elif self._mode == "bento":
+            if self._selected_bento_idx is not None and 0 <= self._selected_bento_idx < len(self._bento_slots):
+                im = self._bento_slots[self._selected_bento_idx].image
+                if im is not None:
+                    return im.file_path, im.name
+        elif self._mode == "wrapped":
+            if 0 <= self._selected_wrapped_idx < len(self._wrapped_slides):
+                sl = self._wrapped_slides[self._selected_wrapped_idx]
+                if sl.template in ("cards", "grid_2x2", "before_after") and sl.cards:
+                    cidx = self._selected_wrapped_card_idx if 0 <= self._selected_wrapped_card_idx < len(sl.cards) else 0
+                    if sl.cards[cidx].image is not None:
+                        return sl.cards[cidx].image.file_path, sl.cards[cidx].image.name
+                elif sl.template == "mega_wall" and len(sl.wall_images) == 1:
+                    return sl.wall_images[0].file_path, sl.wall_images[0].name
+                elif sl.image is not None:
+                    return sl.image.file_path, sl.image.name
+        return "", ""
+
+    def _store_preview_pixmap(self, file_path: str, raw_pix: QPixmap) -> QPixmap:
+        self._raw_pixmaps[file_path] = raw_pix
+        adj = self._adjustments_by_path.get(file_path)
+        if adj is None or adj.is_identity():
+            self._pixmaps[file_path] = raw_pix
+        else:
+            adj_qimg = apply_adjustments_qimage(raw_pix.toImage(), adj)
+            self._pixmaps[file_path] = QPixmap.fromImage(adj_qimg)
+        return self._pixmaps[file_path]
+
+    def _on_adjustments_changed(self, adj: ColorAdjustments) -> None:
+        fp, _ = self._active_selected_photo_info()
+        if not fp:
+            return
+        self._adjustments_by_path[fp] = adj.copy()
+        self._adjust_timer.start()
+
+    def _apply_adjustments_to_previews(self) -> None:
+        # Apply Lightroom-style adjustments ONLY to the selected photo (never the whole collage!)
+        fp, _ = self._active_selected_photo_info()
+        if fp and fp in self._raw_pixmaps:
+            adj = self._adjustments_by_path.get(fp)
+            raw = self._raw_pixmaps[fp]
+            if adj is None or adj.is_identity():
+                self._pixmaps[fp] = raw
+            else:
+                self._pixmaps[fp] = QPixmap.fromImage(apply_adjustments_qimage(raw.toImage(), adj))
+
+            self._summary_canvas._qimages.pop(fp, None)
+            self._bento_canvas._qimages.pop(fp, None)
+            self._wrapped_canvas._qimages.pop(fp, None)
+
+            if self._mode == "mosaic":
+                for it in self._mosaic_items:
+                    if it.image.file_path == fp:
+                        self._rebuild_mosaic_cutout(it)
+
+        self._sync_all_views()
+
     def _load_image_into_strip(self, strip_idx: int, path: str) -> None:
         try:
             meta, pixmap = load_image_with_preview(path)
-            self._pixmaps[meta.file_path] = pixmap
+            self._store_preview_pixmap(meta.file_path, pixmap)
             item = self._strips[strip_idx]
             item.image = meta
             item.reset_transform()
@@ -1177,6 +1466,9 @@ class MainWindow(QMainWindow):
 
     def _rebuild_mosaic_cutout(self, item: MosaicItem) -> None:
         src_pil = self._ensure_mosaic_pil(item.image.file_path)
+        adj = self._adjustments_by_path.get(item.image.file_path)
+        if adj is not None and not adj.is_identity():
+            src_pil = apply_adjustments_pil(src_pil, adj)
         self._mosaic_cutouts[item.item_id] = build_masked_cutout_qimage(
             src_pil, item, max_edge=850
         )
@@ -1199,7 +1491,7 @@ class MainWindow(QMainWindow):
         for idx_in_batch, p in enumerate(paths):
             try:
                 meta, pixmap = load_image_with_preview(p)
-                self._pixmaps[meta.file_path] = pixmap
+                self._store_preview_pixmap(meta.file_path, pixmap)
                 item = MosaicItem(
                     item_id=f"m-{int(time.time() * 1000)}-{len(self._mosaic_items)}-{idx_in_batch}",
                     image=meta,
@@ -1503,7 +1795,7 @@ class MainWindow(QMainWindow):
     def _load_image_into_summary_slot(self, idx: int, path: str) -> None:
         try:
             meta, pixmap = load_image_with_preview(path)
-            self._pixmaps[meta.file_path] = pixmap
+            self._store_preview_pixmap(meta.file_path, pixmap)
             slot = self._summary_slots[idx]
             slot.image = meta
             slot.reset_transform()
@@ -1613,7 +1905,7 @@ class MainWindow(QMainWindow):
     def _load_image_into_bento_slot(self, idx: int, path: str) -> None:
         try:
             meta, pixmap = load_image_with_preview(path)
-            self._pixmaps[meta.file_path] = pixmap
+            self._store_preview_pixmap(meta.file_path, pixmap)
             slot = self._bento_slots[idx]
             slot.image = meta
             slot.reset_transform()
@@ -1680,6 +1972,293 @@ class MainWindow(QMainWindow):
             self._bento_slots[idx].reset_transform()
             self._sync_all_views()
 
+    # --- Astro Wrapped Multi-Slide Handlers ---
+    def _redraw_wrapped_canvas_only(self) -> None:
+        self._wrapped_canvas.set_state(
+            self._wrapped_settings,
+            self._wrapped_slides,
+            self._pixmaps,
+            self._selected_wrapped_idx,
+        )
+
+    def _on_wrapped_deck_changed(self, settings: WrappedDeckSettings) -> None:
+        old_kicker = self._wrapped_settings.global_kicker
+        old_wechat = self._wrapped_settings.wechat_stitch
+        self._wrapped_settings = settings
+        if settings.global_kicker != old_kicker:
+            for sl in self._wrapped_slides:
+                if sl.kicker == old_kicker or not sl.kicker:
+                    sl.kicker = settings.global_kicker
+        if settings.wechat_stitch != old_wechat:
+            if settings.wechat_stitch:
+                entries = get_wechat_strip_entries(
+                    self._wrapped_slides, self._wrapped_settings.active_strip_idx
+                )
+                self._selected_wrapped_idx = entries[0][0] if entries else -1
+            elif self._wrapped_slides and self._selected_wrapped_idx < 0:
+                self._selected_wrapped_idx = 0
+            self._sync_all_views()
+            return
+        self._wrapped_redraw_timer.start()
+
+    def _on_hud_wrap_prev(self) -> None:
+        if self._wrapped_settings.wechat_stitch:
+            self._on_wechat_strip_selected(max(0, self._wrapped_settings.active_strip_idx - 1))
+        else:
+            self._on_wrapped_slide_selected(max(0, self._selected_wrapped_idx - 1))
+
+    def _on_hud_wrap_next(self) -> None:
+        if self._wrapped_settings.wechat_stitch:
+            self._on_wechat_strip_selected(
+                min(self._wrapped_settings.wechat_strip_count - 1, self._wrapped_settings.active_strip_idx + 1)
+            )
+        else:
+            self._on_wrapped_slide_selected(
+                min(len(self._wrapped_slides) - 1, self._selected_wrapped_idx + 1)
+            )
+
+    def _on_wechat_strip_selected(self, strip_idx: int) -> None:
+        n_strips = max(1, int(self._wrapped_settings.wechat_strip_count))
+        self._wrapped_settings.active_strip_idx = max(0, min(n_strips - 1, strip_idx))
+        entries = get_wechat_strip_entries(
+            self._wrapped_slides, self._wrapped_settings.active_strip_idx
+        )
+        self._selected_wrapped_idx = entries[0][0] if entries else -1
+        self._selected_wrapped_card_idx = -1
+        self._sync_all_views()
+
+    def _add_wechat_strip(self) -> None:
+        if self._wrapped_settings.wechat_strip_count >= 10:
+            return
+        self._wrapped_settings.wechat_strip_count += 1
+        self._wrapped_settings.active_strip_idx = self._wrapped_settings.wechat_strip_count - 1
+        self._selected_wrapped_idx = -1
+        self._selected_wrapped_card_idx = -1
+        self._sync_all_views()
+
+    def _delete_wechat_strip(self, strip_idx: int) -> None:
+        if self._wrapped_settings.wechat_strip_count <= 1:
+            return
+        # Remove slides belonging to this strip, and shift higher strip indices down by 1
+        self._wrapped_slides = [
+            s for s in self._wrapped_slides if s.strip_index != strip_idx
+        ]
+        for s in self._wrapped_slides:
+            if s.strip_index > strip_idx:
+                s.strip_index -= 1
+        self._wrapped_settings.wechat_strip_count -= 1
+        self._wrapped_settings.active_strip_idx = min(
+            strip_idx, self._wrapped_settings.wechat_strip_count - 1
+        )
+        entries = get_wechat_strip_entries(
+            self._wrapped_slides, self._wrapped_settings.active_strip_idx
+        )
+        self._selected_wrapped_idx = entries[0][0] if entries else -1
+        self._selected_wrapped_card_idx = -1
+        self._sync_all_views()
+
+    def _prompt_add_wrapped_slide(self) -> None:
+        dlg = WrappedPresetPickerDialog(self)
+        if dlg.exec() and dlg.selected_preset_id:
+            self._add_wrapped_slide_preset(dlg.selected_preset_id)
+
+    def _on_wrapped_card_clicked(self, card_idx: int) -> None:
+        self._selected_wrapped_card_idx = card_idx
+        act_fp, act_name = self._active_selected_photo_info()
+        act_adj = self._adjustments_by_path.get(act_fp, ColorAdjustments()) if act_fp else ColorAdjustments()
+        self._right_sidebar.set_adjustments_state(act_adj, act_name)
+
+    def _on_wrapped_slide_selected(self, idx: int) -> None:
+        if 0 <= idx < len(self._wrapped_slides):
+            self._selected_wrapped_idx = idx
+            self._selected_wrapped_card_idx = -1
+            self._sync_all_views()
+
+    def _add_wrapped_slide_preset(self, preset_id: str) -> None:
+        new_sl = create_slide_from_preset(preset_id, self._wrapped_settings.global_kicker)
+        if self._wrapped_settings.wechat_stitch:
+            new_sl.strip_index = self._wrapped_settings.active_strip_idx
+        self._wrapped_slides.append(new_sl)
+        self._selected_wrapped_idx = len(self._wrapped_slides) - 1
+        self._sync_all_views()
+
+        if preset_id == "mega_wall":
+            box = QMessageBox(self)
+            box.setWindowTitle(tr("wrapped_wall_tip_title"))
+            box.setText(tr("wrapped_wall_tip_msg"))
+            b_slice = box.addButton(tr("mode_grid"), QMessageBox.ButtonRole.ActionRole)
+            b_mosaic = box.addButton(tr("mode_mosaic"), QMessageBox.ButtonRole.ActionRole)
+            b_bento = box.addButton(tr("mode_bento"), QMessageBox.ButtonRole.ActionRole)
+            b_stay = box.addButton(tr("wrapped_wall_stay"), QMessageBox.ButtonRole.AcceptRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == b_slice:
+                self.set_initial_mode("grid")
+            elif clicked == b_mosaic:
+                self.set_initial_mode("mosaic")
+            elif clicked == b_bento:
+                self.set_initial_mode("bento")
+            elif clicked == b_stay:
+                cbox = QMessageBox(self)
+                cbox.setWindowTitle(tr("wrapped_wall_choice_title"))
+                cbox.setText(tr("wrapped_wall_choice_msg"))
+                b_one = cbox.addButton(tr("wrapped_wall_1_photo"), QMessageBox.ButtonRole.AcceptRole)
+                b_batch = cbox.addButton(tr("wrapped_wall_bento_batch"), QMessageBox.ButtonRole.ActionRole)
+                cbox.exec()
+                if cbox.clickedButton() == b_one:
+                    path, _ = QFileDialog.getOpenFileName(
+                        self, tr("dlg_pick_strip", num=1), "", tr("dlg_filter_images")
+                    )
+                    if path:
+                        new_sl.wall_bento = False
+                        self._on_files_dropped_on_wrapped(-1, [path])
+                elif cbox.clickedButton() == b_batch:
+                    new_sl.wall_bento = True
+                    self._pick_wrapped_wall_photos(self._selected_wrapped_idx)
+
+    def _duplicate_wrapped_slide(self, idx: int) -> None:
+        if 0 <= idx < len(self._wrapped_slides):
+            dup = copy.deepcopy(self._wrapped_slides[idx])
+            dup.slide_id = f"ws-{int(time.time() * 1000)}-dup"
+            self._wrapped_slides.insert(idx + 1, dup)
+            self._selected_wrapped_idx = idx + 1
+            self._sync_all_views()
+
+    def _swap_wrapped_slides(self, i: int, j: int) -> None:
+        n = len(self._wrapped_slides)
+        if i != j and 0 <= i < n and 0 <= j < n:
+            self._wrapped_slides[i], self._wrapped_slides[j] = (
+                self._wrapped_slides[j],
+                self._wrapped_slides[i],
+            )
+            self._selected_wrapped_idx = j
+            self._sync_all_views()
+
+    def _delete_wrapped_slide(self, idx: int) -> None:
+        if 0 <= idx < len(self._wrapped_slides) and (
+            len(self._wrapped_slides) > 1 or self._wrapped_settings.wechat_stitch
+        ):
+            self._wrapped_slides.pop(idx)
+            if self._wrapped_settings.wechat_stitch:
+                entries = get_wechat_strip_entries(
+                    self._wrapped_slides, self._wrapped_settings.active_strip_idx
+                )
+                self._selected_wrapped_idx = entries[0][0] if entries else -1
+            else:
+                self._selected_wrapped_idx = (
+                    min(idx, len(self._wrapped_slides) - 1) if self._wrapped_slides else -1
+                )
+            self._sync_all_views()
+
+    def _on_wrapped_slide_edited(self, idx: int, slide: WrappedSlide) -> None:
+        if 0 <= idx < len(self._wrapped_slides):
+            self._wrapped_slides[idx] = slide
+            self._wrapped_redraw_timer.start()
+
+    def _on_canvas_wrapped_transform(self, card_idx: int, ox: float, oy: float, scale: float) -> None:
+        if not (0 <= self._selected_wrapped_idx < len(self._wrapped_slides)):
+            return
+        sl = self._wrapped_slides[self._selected_wrapped_idx]
+        if card_idx >= 0 and card_idx < len(sl.cards):
+            sl.cards[card_idx].offset_x = ox
+            sl.cards[card_idx].offset_y = oy
+            sl.cards[card_idx].scale = scale
+        else:
+            sl.offset_x = ox
+            sl.offset_y = oy
+            sl.scale = scale
+        self._redraw_wrapped_canvas_only()
+
+    def _on_canvas_wrapped_loupe_moved(self, kind: str, nx: float, ny: float) -> None:
+        if not (0 <= self._selected_wrapped_idx < len(self._wrapped_slides)):
+            return
+        sl = self._wrapped_slides[self._selected_wrapped_idx]
+        if kind == "target":
+            sl.loupe_target_x = nx
+            sl.loupe_target_y = ny
+        else:
+            sl.loupe_pos_x = nx
+            sl.loupe_pos_y = ny
+        self._redraw_wrapped_canvas_only()
+
+    def _reset_wrapped_slide_photo(self) -> None:
+        if 0 <= self._selected_wrapped_idx < len(self._wrapped_slides):
+            sl = self._wrapped_slides[self._selected_wrapped_idx]
+            sl.reset_transform()
+            for c in sl.cards:
+                c.reset_transform()
+            self._redraw_wrapped_canvas_only()
+
+    def _pick_wrapped_photo(self, slide_idx: int, card_idx: int) -> None:
+        if not (0 <= slide_idx < len(self._wrapped_slides)):
+            return
+        sl = self._wrapped_slides[slide_idx]
+        if sl.template == "mega_wall":
+            self._pick_wrapped_wall_photos(slide_idx)
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("dlg_pick_strip", num=slide_idx + 1), "", tr("dlg_filter_images")
+        )
+        if not path:
+            return
+        self._on_files_dropped_on_wrapped(card_idx, [path])
+
+    def _pick_wrapped_gear_png(self, slide_idx: int, card_idx: int) -> None:
+        if not (0 <= slide_idx < len(self._wrapped_slides)):
+            return
+        sl = self._wrapped_slides[slide_idx]
+        if not (0 <= card_idx < len(sl.cards)):
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("dlg_pick_logo"), "", tr("dlg_filter_logo")
+        )
+        if path:
+            try:
+                _m, pix = load_image_with_preview(path)
+                self._raw_pixmaps[path] = pix
+                self._pixmaps[path] = pix
+                sl.cards[card_idx].gear_png_path = path
+                self._sync_all_views()
+            except Exception as exc:
+                QMessageBox.warning(self, tr("err_open_title"), str(exc))
+
+    def _pick_wrapped_wall_photos(self, slide_idx: int) -> None:
+        if not (0 <= slide_idx < len(self._wrapped_slides)):
+            return
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, tr("dlg_pick_batch"), "", tr("dlg_filter_images")
+        )
+        if paths:
+            self._on_files_dropped_on_wrapped(-1, paths)
+
+    def _on_files_dropped_on_wrapped(self, card_idx: int, paths: List[str]) -> None:
+        if not (0 <= self._selected_wrapped_idx < len(self._wrapped_slides)) or not paths:
+            return
+        sl = self._wrapped_slides[self._selected_wrapped_idx]
+        try:
+            if sl.template == "mega_wall":
+                for p in paths:
+                    meta, pix = load_image_with_preview(p)
+                    self._store_preview_pixmap(meta.file_path, pix)
+                    sl.wall_images.append(meta)
+            elif sl.template in ("cards", "grid_2x2", "before_after") and sl.cards:
+                start = card_idx if 0 <= card_idx < len(sl.cards) else 0
+                for off, p in enumerate(paths):
+                    if start + off >= len(sl.cards):
+                        break
+                    meta, pix = load_image_with_preview(p)
+                    self._store_preview_pixmap(meta.file_path, pix)
+                    sl.cards[start + off].image = meta
+                    sl.cards[start + off].reset_transform()
+            else:
+                meta, pix = load_image_with_preview(paths[0])
+                self._store_preview_pixmap(meta.file_path, pix)
+                sl.image = meta
+                sl.reset_transform()
+            self._sync_all_views()
+        except Exception as exc:
+            QMessageBox.warning(self, tr("err_open_title"), str(exc))
+
     # --- Watermark & Presets Handlers ---
     def _on_watermark_changed(self, cfg: WatermarkConfig) -> None:
         if not cfg.logo_path:
@@ -1687,55 +2266,16 @@ class MainWindow(QMainWindow):
         elif cfg.logo_path != self._watermark.logo_path or self._logo_pixmap is None:
             self._logo_pixmap = load_logo_pixmap(cfg.logo_path)
         self._watermark = cfg
-        save_app_config(self._watermark, self._presets, get_language())
+        save_app_config(self._watermark, self._presets, get_language(), self._ui_theme)
         self._sync_all_views()
-
-    def _on_watermark_dragged(self, nx: float, ny: float) -> None:
-        self._watermark.anchor = "custom"
-        self._watermark.custom_x = nx
-        self._watermark.custom_y = ny
-        save_app_config(self._watermark, self._presets, get_language())
-        self._right_sidebar.set_watermark_state(self._watermark, self._presets)
-        if self._mode == "grid":
-            self._strip_canvas.set_state(
-                self._grid_settings,
-                self._strips,
-                self._pixmaps,
-                self._selected_strip_idx,
-                self._watermark,
-                self._logo_pixmap,
-            )
-        elif self._mode == "mosaic":
-            self._redraw_mosaic_canvas_only()
-        elif self._mode == "summary":
-            self._summary_canvas.set_state(
-                self._summary_settings,
-                self._summary_slots,
-                self._pixmaps,
-                self._selected_summary_idx,
-                self._watermark,
-                self._logo_pixmap,
-            )
-        else:
-            self._bento_canvas.set_state(
-                self._bento_settings,
-                self._bento_slots,
-                self._pixmaps,
-                self._selected_bento_idx,
-                self._watermark,
-                self._logo_pixmap,
-            )
 
     def _on_save_preset(self, name: str) -> None:
         copy_cfg = WatermarkConfig.from_dict(self._watermark.to_dict())
         copy_cfg.enabled = True
-        preset = WatermarkPreset(
-            preset_id=f"wm-{int(time.time() * 1000)}",
-            name=name,
-            config=copy_cfg,
+        self._presets.insert(
+            0, WatermarkPreset(preset_id=f"wm-{int(time.time() * 1000)}", name=name, config=copy_cfg)
         )
-        self._presets.insert(0, preset)
-        save_app_config(self._watermark, self._presets, get_language())
+        save_app_config(self._watermark, self._presets, get_language(), self._ui_theme)
         self._right_sidebar.set_watermark_state(self._watermark, self._presets)
 
     def _on_apply_preset(self, preset_id: str) -> None:
@@ -1746,16 +2286,23 @@ class MainWindow(QMainWindow):
                 if applied.logo_path != self._watermark.logo_path or self._logo_pixmap is None:
                     self._logo_pixmap = load_logo_pixmap(applied.logo_path)
                 self._watermark = applied
-                save_app_config(self._watermark, self._presets, get_language())
+                save_app_config(self._watermark, self._presets, get_language(), self._ui_theme)
                 self._sync_all_views()
                 break
 
     def _on_delete_preset(self, preset_id: str) -> None:
         self._presets = [p for p in self._presets if p.preset_id != preset_id]
-        save_app_config(self._watermark, self._presets, get_language())
+        save_app_config(self._watermark, self._presets, get_language(), self._ui_theme)
         self._right_sidebar.set_watermark_state(self._watermark, self._presets)
 
-    # --- Export ---
+    def _on_watermark_dragged(self, nx: float, ny: float) -> None:
+        self._watermark.anchor = "custom"
+        self._watermark.custom_x = nx
+        self._watermark.custom_y = ny
+        save_app_config(self._watermark, self._presets, get_language(), self._ui_theme)
+        self._sync_all_views()
+
+    # --- Export (clean: Watermark & WeChat strips are configured directly in workspace) ---
     def _open_export_dialog(self) -> None:
         dlg = ExportDialog(
             mode=self._mode,
@@ -1767,6 +2314,9 @@ class MainWindow(QMainWindow):
             summary_slots=self._summary_slots,
             bento_settings=self._bento_settings,
             bento_slots=self._bento_slots,
+            wrapped_settings=self._wrapped_settings,
+            wrapped_slides=self._wrapped_slides,
+            adjustments_by_path=self._adjustments_by_path,
             watermark=self._watermark,
             logo_pixmap=self._logo_pixmap,
             parent=self,

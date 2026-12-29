@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import io
 import os
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFilter
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -15,6 +15,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 
+from .adjustments import ColorAdjustments, apply_adjustments_pil
 from .background import paint_canvas_background
 from .image_utils import load_original_pil, pil_to_qimage, qimage_to_pil
 from .models import MosaicItem, MosaicSettings
@@ -255,6 +256,8 @@ def export_mosaic(
     fmt: str,
     jpeg_quality: int,
     carousel_splits: int = 1,
+    adjustments: Optional[ColorAdjustments] = None,
+    adjustments_by_path: Optional[Dict[str, ColorAdjustments]] = None,
 ) -> List[str]:
     """
     Renders the Seamless Nebula Mosaic directly from ORIGINAL full-resolution files
@@ -297,6 +300,13 @@ def export_mosaic(
             continue
 
         orig_pil = load_original_pil(item.image.file_path)
+        eff_adj = (
+            adjustments_by_path.get(item.image.file_path)
+            if adjustments_by_path is not None
+            else adjustments
+        )
+        if eff_adj is not None and not eff_adj.is_identity():
+            orig_pil = apply_adjustments_pil(orig_pil, eff_adj)
         cutout_qimg = build_masked_cutout_qimage(orig_pil, item, max_edge=None)
         cw = cutout_qimg.width()
         ch = cutout_qimg.height()

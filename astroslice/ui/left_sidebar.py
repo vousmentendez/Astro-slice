@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..bento_renderer import active_bento_slot_count
+from ..bento_renderer import active_bento_slot_count, ensure_bento_slots
 from ..i18n import tr
 from ..models import (
     BentoSettings,
@@ -38,6 +38,7 @@ from .background_widget import BackgroundControlWidget
 from .canvas_size_widget import CanvasSizeWidget
 from .carousel_widget import CarouselSplitWidget
 from .widgets import ColorButton, SliderRow, make_divider
+from .wrapped_sidebar import WrappedSidebarPage
 
 
 class LeftSidebar(QFrame):
@@ -81,7 +82,7 @@ class LeftSidebar(QFrame):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("LeftSidebar")
-        self.setFixedWidth(295)
+        self.setFixedWidth(312)
 
         self._grid_settings = GridSettings()
         self._strips: List[StripItem] = []
@@ -117,12 +118,14 @@ class LeftSidebar(QFrame):
         self._build_mosaic_page()
         self._build_summary_page()
         self._build_bento_page()
+        self.wrapped_page = WrappedSidebarPage()
+        self._stack.addWidget(self.wrapped_page)
         self.retranslate_ui()
 
     def _build_grid_page(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setContentsMargins(14, 14, 18, 14)
         lay.setSpacing(12)
 
         self._grid_sec_lbl = QLabel()
@@ -250,7 +253,7 @@ class LeftSidebar(QFrame):
     def _build_mosaic_page(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setContentsMargins(14, 14, 18, 14)
         lay.setSpacing(11)
 
         self._mosaic_sec_lbl = QLabel()
@@ -406,7 +409,7 @@ class LeftSidebar(QFrame):
     def _build_summary_page(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setContentsMargins(14, 14, 18, 14)
         lay.setSpacing(10)
 
         self._sum_sec_lbl = QLabel()
@@ -549,7 +552,7 @@ class LeftSidebar(QFrame):
     def _build_bento_page(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setContentsMargins(14, 14, 18, 14)
         lay.setSpacing(10)
 
         self._bento_sec_lbl = QLabel()
@@ -589,24 +592,24 @@ class LeftSidebar(QFrame):
         eb_lay.setContentsMargins(0, 0, 0, 0)
         eb_lay.setSpacing(8)
         self._bento_rows_slider = SliderRow(
-            tr("bento_rows"), 1, 5, 2, step=1, unit="", default_val=2
+            tr("bento_rows"), 1, 20, 2, step=1, unit="", default_val=2
         )
         self._bento_rows_slider.value_changed.connect(lambda _: self._emit_bento_settings())
         eb_lay.addWidget(self._bento_rows_slider)
         self._bento_cols_slider = SliderRow(
-            tr("bento_cols"), 1, 5, 3, step=1, unit="", default_val=3
+            tr("bento_cols"), 1, 25, 3, step=1, unit="", default_val=3
         )
         self._bento_cols_slider.value_changed.connect(lambda _: self._emit_bento_settings())
         eb_lay.addWidget(self._bento_cols_slider)
         lay.addWidget(self._bento_equal_box)
 
-        # Dynamic Bento controls (Tile count & Shuffle)
+        # Dynamic Bento controls (Tile count up to 500 & Shuffle)
         self._bento_dyn_box = QWidget()
         db_lay = QVBoxLayout(self._bento_dyn_box)
         db_lay.setContentsMargins(0, 0, 0, 0)
         db_lay.setSpacing(8)
         self._bento_count_slider = SliderRow(
-            tr("bento_count"), 3, 12, 6, step=1, unit="", default_val=6
+            tr("bento_count"), 3, 500, 6, step=1, unit="", default_val=6
         )
         self._bento_count_slider.value_changed.connect(lambda _: self._emit_bento_settings())
         db_lay.addWidget(self._bento_count_slider)
@@ -740,6 +743,7 @@ class LeftSidebar(QFrame):
         self._bento_bg_widget.retranslate_ui()
         self._bento_carousel.retranslate_ui()
         self._bento_batch_btn.setText(tr("batch_add_btn"))
+        self.wrapped_page.retranslate_ui()
 
         self.set_grid_state(
             self._grid_settings, self._strips, self._pixmaps, self._selected_strip_idx
@@ -755,7 +759,7 @@ class LeftSidebar(QFrame):
         )
 
     def set_mode(self, mode: str) -> None:
-        idx = {"grid": 0, "mosaic": 1, "summary": 2, "bento": 3}.get(mode, 0)
+        idx = {"grid": 0, "mosaic": 1, "summary": 2, "bento": 3, "wrapped": 4}.get(mode, 0)
         self._stack.setCurrentIndex(idx)
 
     def set_grid_state(
@@ -1333,12 +1337,14 @@ class LeftSidebar(QFrame):
         self._bento_carousel.set_splits(settings.carousel_splits)
 
         active_n = active_bento_slot_count(settings)
+        ensure_bento_slots(slots, active_n)
         visible = slots[:active_n]
         filled = sum(1 for s in visible if s.image is not None)
         self._bento_list_title.setText(tr("bento_slots_title", filled=filled, total=len(visible)))
 
         self._bento_list.clear()
-        for i, slot in enumerate(visible):
+        # Cap sidebar row widgets at 60 so 500-tile Bento walls remain 60fps instant!
+        for i, slot in enumerate(visible[:60]):
             item = QListWidgetItem()
             row = QWidget()
             r_lay = QHBoxLayout(row)

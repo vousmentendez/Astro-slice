@@ -31,6 +31,7 @@ echo [3/4] Building AstroSlice.exe via PyInstaller...
     --name "AstroSlice" ^
     --icon "assets\icon.ico" ^
     --add-data "assets;assets" ^
+    --collect-data "certifi" ^
     --exclude-module PySide6.QtWebEngine ^
     --exclude-module PySide6.QtWebEngineCore ^
     --exclude-module PySide6.QtWebEngineWidgets ^

@@ -16,10 +16,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..adjustments import ColorAdjustments
 from ..i18n import tr
 from ..models import MosaicItem, StripItem, WatermarkConfig, WatermarkPreset
+from .adjust_panel import QuickAdjustPanel
 from .watermark_panel import WatermarkPanel
-from .widgets import SliderRow, make_divider
+from .widgets import CollapsibleSection, SliderRow, make_divider
 
 
 class RightSidebar(QFrame):
@@ -36,7 +38,7 @@ class RightSidebar(QFrame):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("RightSidebar")
-        self.setFixedWidth(290)
+        self.setFixedWidth(312)
 
         self._selected_strip_index: Optional[int] = None
         self._selected_strip: Optional[StripItem] = None
@@ -57,15 +59,20 @@ class RightSidebar(QFrame):
 
         content = QWidget()
         lay = QVBoxLayout(content)
-        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setContentsMargins(14, 14, 20, 14)
         lay.setSpacing(12)
         scroll.setWidget(content)
 
         self._build_strip_section(lay)
         self._build_mosaic_section(lay)
 
+        self.adjust_panel = QuickAdjustPanel()
+        self._adjust_collapsible = CollapsibleSection(tr("adj_section"), self.adjust_panel, expanded=True)
+        lay.addWidget(self._adjust_collapsible)
+
         self.watermark_panel = WatermarkPanel()
-        lay.addWidget(self.watermark_panel)
+        self._wm_collapsible = CollapsibleSection(tr("wm_section"), self.watermark_panel, expanded=False)
+        lay.addWidget(self._wm_collapsible)
         lay.addStretch()
 
         self.retranslate_ui()
@@ -266,7 +273,10 @@ class RightSidebar(QFrame):
             self._mosaic_total,
             self._selected_mosaic_is_hero,
         )
+        self.adjust_panel.retranslate_ui()
+        self._adjust_collapsible.set_title(tr("adj_section"))
         self.watermark_panel.retranslate_ui()
+        self._wm_collapsible.set_title(tr("wm_section"))
 
     def set_mode(self, mode: str) -> None:
         self._strip_section.setVisible(mode in ("grid", "summary", "bento"))
@@ -342,6 +352,9 @@ class RightSidebar(QFrame):
             self._m_fwd_btn.setEnabled(index < total - 1)
 
         self._syncing = False
+
+    def set_adjustments_state(self, adj: ColorAdjustments, target_name: str = "") -> None:
+        self.adjust_panel.set_state(adj, target_name)
 
     def set_watermark_state(self, config: WatermarkConfig, presets: List[WatermarkPreset]) -> None:
         self.watermark_panel.set_state(config, presets)
