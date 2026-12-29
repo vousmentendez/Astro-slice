@@ -888,7 +888,7 @@ class MainWindow(QMainWindow):
         lay.setSpacing(10)
 
         h = QLabel(tr("update_dialog_header", ver=latest_ver))
-        h.setStyleSheet("font-size: 14px; font-weight: 600; color: #f5f5f5;")
+        h.setStyleSheet("font-size: 14px; font-weight: 600;")
         sub = QLabel(tr("update_dialog_current", cur=__version__))
         sub.setProperty("role", "muted")
         lay.addWidget(h)
@@ -898,10 +898,6 @@ class MainWindow(QMainWindow):
             box = QTextBrowser()
             box.setPlainText(notes)
             box.setMaximumHeight(160)
-            box.setStyleSheet(
-                "background-color: #141414; border: 1px solid #2e2e2e; "
-                "border-radius: 6px; padding: 6px; color: #d4d4d4;"
-            )
             lay.addWidget(box)
 
         row = QHBoxLayout()

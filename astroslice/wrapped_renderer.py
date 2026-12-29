@@ -446,7 +446,9 @@ def render_wrapped_slide_to_painter(
         fw = (width - pad * 2.0) * (clamp(slide.frame_w_pct, 40, 100) / 100.0)
         fh = (height * 0.56) * (clamp(slide.frame_h_pct, 30, 100) / 100.0)
         fx = (width - fw) / 2.0
-        fy = clamp(y_cur + (slide.frame_y_offset / 100.0) * height * 0.4, pad, max(pad, height - fh - pad))
+        min_fy = y_cur
+        max_fy = max(min_fy, height - fh - pad)
+        fy = clamp(y_cur + (slide.frame_y_offset / 100.0) * height * 0.4, min_fy, max_fy)
         frame_rect = QRectF(fx, fy, max(60.0, fw), max(60.0, fh))
         hits.photo_rect = frame_rect
         rad = min(max(4.0, slide.corner_radius * ref), frame_rect.height() * 0.25)

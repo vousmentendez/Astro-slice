@@ -257,7 +257,7 @@ class ExportDialog(QDialog):
         hdr = QVBoxLayout()
         hdr.setSpacing(2)
         t = QLabel(tr("export_header"))
-        t.setStyleSheet("font-size: 14px; font-weight: 600; color: #f5f5f5;")
+        t.setStyleSheet("font-size: 14px; font-weight: 600;")
         self._dims_lbl = QLabel("")
         self._dims_lbl.setProperty("role", "mono")
         self._dims_lbl.setWordWrap(True)

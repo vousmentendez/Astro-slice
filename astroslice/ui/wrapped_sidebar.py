@@ -710,7 +710,10 @@ class WrappedSidebarPage(QWidget):
 
         for cidx, card in enumerate(sl.cards):
             box = QWidget()
-            box.setStyleSheet("background-color: #161616; border: 1px solid #2b2b2b; border-radius: 6px;")
+            box.setStyleSheet(
+                "background-color: rgba(128, 128, 128, 0.08); "
+                "border: 1px solid rgba(128, 128, 128, 0.25); border-radius: 6px;"
+            )
             bl = QVBoxLayout(box)
             bl.setContentsMargins(6, 6, 6, 6)
             bl.setSpacing(4)
@@ -766,20 +769,23 @@ class WrappedSidebarPage(QWidget):
             bl.addLayout(btn_r)
             self._cards_rows_host.addWidget(box)
 
+    def _has_active_slide(self) -> bool:
+        return 0 <= self._selected_idx < len(self._slides)
+
     def _add_card_item(self) -> None:
-        if not self._slides:
+        if not self._has_active_slide():
             return
         sl = self._slides[self._selected_idx]
         max_c = 5 if sl.template == "cards" else 6
         if len(sl.cards) >= max_c:
             return
         n = len(sl.cards) + 1
-        sl.cards.append(WrappedCardItem(card_id=f"{sl.slide_id}-c{n}", title=f"Category {n}", subtitle="00 photos"))
+        sl.cards.append(WrappedCardItem(card_id=f"{sl.slide_id}-c{n}", title=f"Category {n}", subtitle="00 works"))
         self.set_state(self._deck_settings, self._slides, self._selected_idx)
         self.slide_edited.emit(self._selected_idx, sl)
 
     def _remove_card_item(self, card_idx: int) -> None:
-        if not self._slides:
+        if not self._has_active_slide():
             return
         sl = self._slides[self._selected_idx]
         if len(sl.cards) > 1 and 0 <= card_idx < len(sl.cards):
@@ -788,7 +794,7 @@ class WrappedSidebarPage(QWidget):
             self.slide_edited.emit(self._selected_idx, sl)
 
     def _clear_wall_photos(self) -> None:
-        if not self._slides:
+        if not self._has_active_slide():
             return
         sl = self._slides[self._selected_idx]
         sl.wall_images.clear()
@@ -798,7 +804,7 @@ class WrappedSidebarPage(QWidget):
         self.slide_edited.emit(self._selected_idx, sl)
 
     def _shuffle_wall_bento(self) -> None:
-        if not self._slides:
+        if not self._has_active_slide():
             return
         sl = self._slides[self._selected_idx]
         sl.wall_bento = True
@@ -813,14 +819,14 @@ class WrappedSidebarPage(QWidget):
         self.deck_settings_changed.emit(self._deck_settings)
 
     def _on_text_color_picked(self, hex_col: str) -> None:
-        if self._syncing or not self._slides:
+        if self._syncing or not self._has_active_slide():
             return
         sl = self._slides[self._selected_idx]
         sl.text_color = hex_col
         self.slide_edited.emit(self._selected_idx, sl)
 
     def _reset_text_color(self) -> None:
-        if not self._slides:
+        if not self._has_active_slide():
             return
         sl = self._slides[self._selected_idx]
         sl.text_color = ""
@@ -828,7 +834,7 @@ class WrappedSidebarPage(QWidget):
         self.slide_edited.emit(self._selected_idx, sl)
 
     def _edit_card_field(self, card_idx: int, field: str, val: str) -> None:
-        if self._syncing or not self._slides:
+        if self._syncing or not self._has_active_slide():
             return
         sl = self._slides[self._selected_idx]
         if 0 <= card_idx < len(sl.cards):
@@ -836,7 +842,7 @@ class WrappedSidebarPage(QWidget):
             self.slide_edited.emit(self._selected_idx, sl)
 
     def _toggle_card_gear_side(self, card_idx: int) -> None:
-        if not self._slides:
+        if not self._has_active_slide():
             return
         sl = self._slides[self._selected_idx]
         if 0 <= card_idx < len(sl.cards):
@@ -859,19 +865,30 @@ class WrappedSidebarPage(QWidget):
 
     def _on_theme_clicked(self, idx: int) -> None:
         self._blur_box.setVisible(idx == 2)
-        # When switching to Blur theme on full-bleed slide, auto-shrink the frame so
-        # the blurred background surrounds the zoomed-out photo cleanly!
-        if idx == 2 and self._frame_w_slider.value() >= 98 and self._frame_h_slider.value() >= 98:
-            self._frame_w_slider.set_value(84, emit=False)
-            self._frame_h_slider.set_value(62, emit=False)
-            self._frame_y_slider.set_value(-6, emit=False)
+        if not self._has_active_slide():
+            return
+        sl = self._slides[self._selected_idx]
+        # Never shrink 'framed' / 'cards' / 'grid_2x2' / 'before_after' / 'mega_wall' —
+        # they already have margins showing the blurred background!
+        # Only on full-bleed 'full_stat' at 100%x100%, gently inset so the blur frame is visible.
+        if (
+            idx == 2
+            and sl.template == "full_stat"
+            and self._frame_w_slider.value() >= 99
+            and self._frame_h_slider.value() >= 99
+        ):
+            self._frame_w_slider.set_value(88, emit=False)
+            self._frame_h_slider.set_value(70, emit=False)
+            self._frame_y_slider.set_value(-4, emit=False)
+        if not sl.text_color:
+            self._tc_btn.set_color("#111111" if idx == 1 else "#ffffff", emit=False)
         self._emit_slide_edit()
 
     def _on_scrim_clicked(self, idx: int) -> None:
         self._emit_slide_edit()
 
     def _emit_slide_edit(self) -> None:
-        if self._syncing or not self._slides:
+        if self._syncing or not self._has_active_slide():
             return
         sl = self._slides[self._selected_idx]
         sl.theme = ("dark", "light", "blur")[max(0, self._theme_group.checkedId())]
